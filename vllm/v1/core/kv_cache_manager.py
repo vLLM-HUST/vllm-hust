@@ -149,6 +149,10 @@ class KVCacheManager:
         # this comment because when the log stats is enabled there are still
         # potential configs we could expose in the future.
         self.prefix_cache_stats = PrefixCacheStats() if log_stats else None
+        # Telemetry: set by the most recent *failed* ``allocate_slots`` call and
+        # cleared at the start of every call, so it is live exactly during the
+        # scheduler's preemption retry loop (which is the only consumer).
+        self._last_allocation_failure: dict[str, object] | None = None
 
         self.coordinator = get_kv_cache_coordinator(
             kv_cache_config=kv_cache_config,
@@ -340,6 +344,29 @@ class KVCacheManager:
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
 
+    def _record_allocation_failure(
+        self,
+        required_blocks: int,
+        available_blocks: int,
+        num_new_tokens: int,
+        stage: str,
+    ) -> None:
+        """Record why the current ``allocate_slots`` call failed.
+
+        Args:
+            required_blocks: Blocks the request needs for this step.
+            available_blocks: Blocks the pool can actually hand out.
+            num_new_tokens: Number of tokens this allocation tried to schedule.
+            stage: Name of the check that rejected the allocation.
+        """
+        self._last_allocation_failure = {
+            "required_blocks": int(required_blocks),
+            "available_blocks": int(available_blocks),
+            "deficit_blocks": max(0, int(required_blocks) - int(available_blocks)),
+            "num_new_tokens": int(num_new_tokens),
+            "stage": stage,
+        }
+
     def allocate_slots(
         self,
         request: Request,
@@ -436,6 +463,9 @@ class KVCacheManager:
         Returns:
             A list of new allocated blocks.
         """
+        # Clear the failure record first: it must describe this call only.
+        self._last_allocation_failure = None
+
         # When loading KV data asynchronously, we may have zero new tokens to
         # compute while still allocating slots for externally computed tokens.
         if num_new_tokens == 0 and num_external_computed_tokens == 0:
@@ -483,7 +513,14 @@ class KVCacheManager:
                 apply_admission_cap=True,
             )
             required_blocks = num_blocks_to_allocate + watermark_blocks
-            if required_blocks > self.block_pool.get_num_free_blocks():
+            free_blocks = self.block_pool.get_num_free_blocks()
+            if required_blocks > free_blocks:
+                self._record_allocation_failure(
+                    required_blocks,
+                    free_blocks,
+                    num_new_tokens,
+                    "full_sequence_must_fit",
+                )
                 return None
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
@@ -523,6 +560,12 @@ class KVCacheManager:
         required_blocks = num_blocks_to_allocate + watermark_blocks
         if required_blocks > available_blocks:
             # Cannot allocate new blocks
+            self._record_allocation_failure(
+                required_blocks,
+                available_blocks,
+                num_new_tokens,
+                "insufficient_free_blocks",
+            )
             return None
 
         if (
