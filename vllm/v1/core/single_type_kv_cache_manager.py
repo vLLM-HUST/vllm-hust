@@ -515,6 +515,12 @@ class SingleTypeKVCacheManager(ABC):
         """
         return None
 
+    #: Whether this manager can release only a trailing block range while the
+    #: request keeps its prefix (partial preemption). Layouts with sparse block
+    #: semantics (sliding window, Mamba, cross-attention) cannot express that,
+    #: so they keep the default and callers fall back to a full free.
+    supports_partial_free: ClassVar[bool] = False
+
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         """
         Pop the request's bookkeeping and return its blocks without yet
@@ -543,6 +549,50 @@ class SingleTypeKVCacheManager(ABC):
         """
         # Free blocks in reverse order so that the tail blocks are freed first.
         self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
+
+    def supports_partial_release(self) -> bool:
+        """Whether ``free_partial`` can be used for this manager."""
+        return self.supports_partial_free
+
+    def pop_blocks_for_free_partial(
+        self, request_id: str, keep_blocks: int
+    ) -> list[KVCacheBlock]:
+        """Pop the request's trailing blocks, keeping its first ``keep_blocks``.
+
+        Partial preemption keeps the request's prefix in place: the retained
+        blocks stay referenced by the request (so a shared prefix keeps its
+        reference count above zero and cannot be drained) while the returned
+        tail blocks go back to the block pool.
+
+        Args:
+            request_id: The request ID.
+            keep_blocks: Number of leading blocks to retain; ``0`` frees
+                everything and is equivalent to :meth:`pop_blocks_for_free`.
+
+        Returns:
+            The released blocks in allocation order (tail last).
+        """
+        req_blocks = self.req_to_blocks.get(request_id)
+        if req_blocks is None:
+            return []
+        keep_blocks = max(0, min(keep_blocks, len(req_blocks)))
+        if keep_blocks == 0:
+            return self.pop_blocks_for_free(request_id)
+        freed = req_blocks[keep_blocks:]
+        del req_blocks[keep_blocks:]
+        # The retained prefix is still cached for this request, so the cached
+        # count must not exceed what it keeps.
+        cached = self.num_cached_block.get(request_id)
+        if cached is not None:
+            self.num_cached_block[request_id] = min(cached, keep_blocks)
+        self._partial_hit_reqs.pop(request_id, None)
+        return freed
+
+    def free_partial(self, request_id: str, keep_blocks: int) -> None:
+        """Free the request's trailing blocks, keeping its first ``keep_blocks``."""
+        self.block_pool.free_blocks(
+            reversed(self.pop_blocks_for_free_partial(request_id, keep_blocks))
+        )
 
     @abstractmethod
     def get_num_common_prefix_blocks(self, running_request_id: str) -> int:
@@ -700,6 +750,9 @@ class SingleTypeKVCacheManager(ABC):
 
 class FullAttentionManager(SingleTypeKVCacheManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
+    #: Full attention keeps one dense block table, so a prefix can be retained
+    #: while its tail is released.
+    supports_partial_free: ClassVar[bool] = True
 
     @classmethod
     def find_longest_cache_hit(

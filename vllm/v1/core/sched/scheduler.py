@@ -1425,11 +1425,25 @@ class Scheduler(SchedulerInterface):
         assert request.status == RequestStatus.RUNNING, (
             "Only running requests can be preempted"
         )
-        self._free_request_blocks(request)
+        retain_tokens = 0
+        keep_blocks = self._preemption_keep_blocks(request)
+        if keep_blocks is not None:
+            keep_blocks = int(keep_blocks)
+            computed_blocks = (
+                request.num_computed_tokens + self.block_size - 1
+            ) // self.block_size
+            if keep_blocks <= 0 or keep_blocks >= computed_blocks:
+                keep_blocks = None
+            elif not self._free_partial_blocks(request, keep_blocks):
+                keep_blocks = None
+            else:
+                retain_tokens = keep_blocks * self.block_size
+        if keep_blocks is None:
+            self._free_request_blocks(request)
         self.encoder_cache_manager.free(request)
         self._inflight_prefills.discard(request)
         request.status = RequestStatus.PREEMPTED
-        request.num_computed_tokens = 0
+        request.num_computed_tokens = retain_tokens
         if request.spec_token_ids:
             request.spec_token_ids = []
         # Async scheduling: mark all in-flight output as stale. Its tokens are
@@ -1451,6 +1465,18 @@ class Scheduler(SchedulerInterface):
         # Put the request back to the waiting queue.
         self.waiting.prepend_request(request)
         self.reset_preempted_req_ids.add(request.request_id)
+
+    def _preemption_keep_blocks(self, request: Request) -> int | None:
+        """Leading blocks to retain when preempting ``request``.
+
+        ``None`` (default) keeps the whole-request preemption semantics.
+        Returning a block count makes the preemption *partial*: only the tail
+        is released and the request resumes from
+        ``keep_blocks * block_size`` computed tokens with its prefix still
+        allocated. The value is validated by :meth:`_preempt_request`; an
+        invalid or unsupported value falls back to a full preemption.
+        """
+        return None
 
     def _select_preemption_victim(self, request: Request, timestamp: float) -> Request:
         candidates = tuple(
@@ -2564,6 +2590,32 @@ class Scheduler(SchedulerInterface):
         blocks = self.kv_cache_manager.pop_blocks_for_free(request)
         if blocks:
             self.deferred_frees.append((self.sched_step_seq, blocks))
+
+    def _free_partial_blocks(self, request: Request, keep_blocks: int) -> bool:
+        """Free only the request's trailing blocks (partial preemption).
+
+        Mirrors :meth:`_free_request_blocks`: the released tail may still be
+        written by an in-flight GPU step, so it goes through the same deferred
+        path, while the retained prefix stays untouched.
+
+        Returns:
+            ``False`` when a partial release is not supported; nothing was
+            freed and the caller must fall back to a full free.
+        """
+        if not self.kv_cache_manager.supports_partial_free():
+            return False
+        if not self.defer_block_free or (
+            request.last_sched_seq <= self.processed_step_seq
+        ):
+            return self.kv_cache_manager.free_partial(request, keep_blocks)
+        blocks = self.kv_cache_manager.pop_blocks_for_free_partial(
+            request, keep_blocks
+        )
+        if blocks is None:
+            return False
+        if blocks:
+            self.deferred_frees.append((self.sched_step_seq, blocks))
+        return True
 
     def _free_cow_retained_blocks(
         self, blocks: list[KVCacheBlock], fence_seq: int

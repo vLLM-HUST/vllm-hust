@@ -616,6 +616,37 @@ class KVCacheManager:
         """
         self.coordinator.free(request.request_id)
 
+    def supports_partial_free(self) -> bool:
+        """Whether this cache layout supports releasing a trailing block range."""
+        return self.coordinator.supports_partial_free()
+
+    def free_partial(self, request: Request, keep_blocks: int) -> bool:
+        """Free only the trailing blocks of ``request``, keeping its prefix.
+
+        Part of partial preemption: the request retains its first
+        ``keep_blocks`` blocks so it can resume from
+        ``keep_blocks * block_size`` computed tokens without re-allocating (or
+        re-computing) the prefix.
+
+        Returns:
+            ``False`` when the layout cannot express a partial release (nothing
+            was freed); the caller must then call :meth:`free`.
+        """
+        return self.coordinator.free_partial(request.request_id, keep_blocks)
+
+    def pop_blocks_for_free_partial(
+        self, request: Request, keep_blocks: int
+    ) -> list[KVCacheBlock] | None:
+        """Pop the trailing blocks of ``request`` without freeing them.
+
+        Used by the deferred-free path, which must not return blocks to the
+        pool while an in-flight GPU step may still write them. Returns ``None``
+        when a partial release is not supported.
+        """
+        return self.coordinator.pop_blocks_for_free_partial(
+            request.request_id, keep_blocks
+        )
+
     def remove_skipped_blocks(
         self,
         request_id: str,

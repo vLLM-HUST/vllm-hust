@@ -335,6 +335,48 @@ class KVCacheCoordinator(ABC):
         for manager in self.single_type_managers:
             manager.free(request_id)
 
+    def supports_partial_free(self) -> bool:
+        """Whether every per-type manager can release only a trailing range."""
+        return all(
+            manager.supports_partial_release()
+            for manager in self.single_type_managers
+        )
+
+    def free_partial(self, request_id: str, keep_blocks: int) -> bool:
+        """Release only the trailing blocks of ``request_id``.
+
+        The request keeps its first ``keep_blocks`` blocks, which is what
+        partial preemption needs: the retained prefix stays referenced (so a
+        shared prefix cannot be drained) and the request can resume from
+        ``keep_blocks * block_size`` computed tokens.
+
+        Returns:
+            ``False`` when the layout cannot represent a partial release; in
+            that case nothing is freed and the caller must do a full free.
+        """
+        if not self.supports_partial_free():
+            return False
+        for manager in self.single_type_managers:
+            manager.free_partial(request_id, keep_blocks)
+        return True
+
+    def pop_blocks_for_free_partial(
+        self, request_id: str, keep_blocks: int
+    ) -> list[KVCacheBlock] | None:
+        """Pop the trailing blocks of ``request_id`` without freeing them.
+
+        Same contract as :meth:`pop_blocks_for_free`, for partial releases.
+        Returns ``None`` when a partial release is not supported.
+        """
+        if not self.supports_partial_free():
+            return None
+        blocks: list[KVCacheBlock] = []
+        for manager in self.single_type_managers:
+            blocks.extend(
+                manager.pop_blocks_for_free_partial(request_id, keep_blocks)
+            )
+        return blocks
+
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         """
         Pop the request's bookkeeping from all single-type managers and
