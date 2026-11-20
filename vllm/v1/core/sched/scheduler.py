@@ -205,6 +205,10 @@ class Scheduler(SchedulerInterface):
         self.skipped_waiting = create_request_queue(self.policy)
         self.running: list[Request] = []
         self.preemption_policy = PreemptionPolicyController(vllm_config)
+        # Number of retained prefixes released to keep admission live when
+        # partial preemption pins the block pool (see
+        # `_reclaim_retained_prefixes`).
+        self.num_retained_reclaims = 0
 
         # The request IDs that are finished in between the previous and the
         # current steps. This is used to notify the workers about the finished
@@ -529,6 +533,10 @@ class Scheduler(SchedulerInterface):
         scheduled_resumed_reqs: list[Request] = []
         scheduled_running_reqs: list[Request] = []
         preempted_reqs: list[Request] = []
+        # Partial preemption keeps a preempted request's prefix blocks in the
+        # waiting queue; they are reclaimed at most once per step (see
+        # `_reclaim_retained_prefixes`).
+        retained_reclaimed = False
 
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
         num_scheduled_tokens: dict[str, int] = {}
@@ -1102,6 +1110,17 @@ class Scheduler(SchedulerInterface):
                     # manager
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
+                    # Partial preemption retains prefix blocks in the waiting
+                    # queue. Only running requests are preemption candidates, so
+                    # retained blocks pin the pool once the running set drains
+                    # and no further eviction can be triggered: admission then
+                    # fails forever. Release retained prefixes, oldest first,
+                    # and retry the admission once in this step.
+                    if not retained_reclaimed and self._reclaim_retained_prefixes(
+                        request
+                    ):
+                        retained_reclaimed = True
+                        continue
                     break
 
                 # KVTransfer: the connector uses this info to determine
@@ -2616,6 +2635,65 @@ class Scheduler(SchedulerInterface):
         if blocks:
             self.deferred_frees.append((self.sched_step_seq, blocks))
         return True
+
+    def _reclaim_retained_prefixes(self, requester: Request) -> int:
+        """Release retained prefix blocks so that ``requester`` can be admitted.
+
+        Partial preemption keeps the prefix blocks of a preempted request so
+        that resuming it does not recompute the prefix. Such a request sits in
+        the waiting queue, and only running requests are preemption candidates,
+        so retained blocks cannot be reclaimed by the normal preemption path.
+        Once retained prefixes pin the block pool and the running set has
+        drained, no eviction can be triggered any more and admission fails
+        forever: the engine deadlocks. This releases retained prefixes (oldest
+        first, the requester last) until ``requester`` is likely to fit.
+
+        Returns:
+            The number of requests whose retained prefix was released.
+        """
+        remaining_tokens = requester.num_tokens - requester.num_computed_tokens
+        if remaining_tokens <= 0:
+            return 0
+        need_tokens = min(remaining_tokens, self.max_num_scheduled_tokens)
+        target_free = -(-need_tokens // self.block_size) + 1
+        block_pool = self.kv_cache_manager.block_pool
+
+        reclaimed = 0
+        for request in list(self.waiting):
+            if block_pool.get_num_free_blocks() >= target_free:
+                break
+            if request is requester or request.num_computed_tokens <= 0:
+                continue
+            if request.status != RequestStatus.PREEMPTED:
+                continue
+            self._release_retained_prefix(request)
+            reclaimed += 1
+        # Last resort: the requester's own retained prefix. Releasing it lets
+        # the retried admission rebuild the prefix from the cache hit chain.
+        if (
+            block_pool.get_num_free_blocks() < target_free
+            and requester.num_computed_tokens > 0
+            and requester.status == RequestStatus.PREEMPTED
+        ):
+            self._release_retained_prefix(requester)
+            reclaimed += 1
+        if reclaimed:
+            self.num_retained_reclaims += reclaimed
+        return reclaimed
+
+    def _release_retained_prefix(self, request: Request) -> None:
+        """Free a waiting request's retained prefix (partial preemption)."""
+        retained_tokens = request.num_computed_tokens
+        if retained_tokens <= 0:
+            return
+        self._free_request_blocks(request)
+        request.num_computed_tokens = 0
+        logger.info(
+            "Reclaimed %d retained prefix tokens of waiting request %s "
+            "to keep admission live under partial preemption.",
+            retained_tokens,
+            request.request_id,
+        )
 
     def _free_cow_retained_blocks(
         self, blocks: list[KVCacheBlock], fence_seq: int
