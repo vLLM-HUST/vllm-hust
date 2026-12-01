@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
@@ -265,6 +266,17 @@ class KVCacheManager:
                 request.block_hashes, max_cache_hit_length
             )
         )
+
+        # Local instrumentation (not for upstream): per-request prefix-cache
+        # hit length, so the multi-turn hazard can be measured per request
+        # instead of only through the engine's cumulative hit-rate metric.
+        if os.getenv("BIDKV2_LOG_PREFIX_HIT") == "1":
+            logger.info(
+                "[PREFIX_HIT] rid=%s prompt_tokens=%d hit_tokens=%d",
+                request.request_id,
+                request.num_tokens,
+                num_new_computed_tokens,
+            )
 
         # When kv_cache_report_mode is "full", emit BlockStored events
         # for the reused prefix cache blocks so that external consumers

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -209,6 +210,89 @@ class Scheduler(SchedulerInterface):
         # partial preemption pins the block pool (see
         # `_reclaim_retained_prefixes`).
         self.num_retained_reclaims = 0
+        # Session pinning (multi-turn prefix retention): finished requests of a
+        # conversation keep their blocks in the pool so that the next turn of
+        # the same conversation still hits its history. Disabled by default.
+        self._session_pin_enabled = os.environ.get("BIDKV2_SESSION_PIN", "0") == "1"
+        self._session_pin_budget = int(
+            os.environ.get("BIDKV2_SESSION_PIN_BLOCKS", "0") or 0
+        )
+        # ``reject`` keeps the first chains that fit (peak coverage);
+        # ``youngest`` rotates a slot to a newer conversation when the pool is
+        # full, on the theory that a chain with more turns left is worth more
+        # than one whose conversation is about to end.
+        self._session_pin_policy = os.environ.get(
+            "BIDKV2_SESSION_PIN_POLICY", "reject"
+        )
+        # Online regime gate: only retain when the pool is actually contended,
+        # so a workload with spare capacity (where pinning can only hurt) keeps
+        # the vanilla behaviour.  ``waiting`` uses the admission queue as the
+        # signal; ``free`` uses the free-block ratio.
+        self._session_pin_gate = os.environ.get(
+            "BIDKV2_SESSION_PIN_GATE", "off"
+        ).strip().lower()
+        self._session_pin_gate_frac = float(
+            os.environ.get("BIDKV2_SESSION_PIN_GATE_FREE_FRAC", "0.15") or 0.15
+        )
+        # Adaptive (self-degrading) pin budget.  The budget is a hill-climbing
+        # controller over the observed prefix-cache hit rate: it grows while the
+        # hit rate still improves without admission pressure, and shrinks fast
+        # as soon as it stops paying off (``AIMD``).  A budget of zero is the
+        # upstream behaviour, so a workload the mechanism does not suit
+        # degrades back to vanilla vLLM on its own.
+        self._pin_adaptive = (
+            os.environ.get("BIDKV2_SESSION_PIN_ADAPTIVE", "0") == "1"
+        )
+        self._pin_window_hit = 0
+        self._pin_window_prompt = 0
+        self._pin_window_events = 0
+        self._pin_budget_frac = float(
+            os.environ.get("BIDKV2_SESSION_PIN_START_FRAC", "0.25") or 0.25
+        )
+        self._pin_budget_cap_frac = float(
+            os.environ.get("BIDKV2_SESSION_PIN_CAP_FRAC", "0.80") or 0.80
+        )
+        self._pin_window_size = int(
+            os.environ.get("BIDKV2_SESSION_PIN_WINDOW", "15") or 15
+        )
+        self._pin_step_counter = 0
+        self._pin_last_rate: float | None = None
+        self._pin_last_reclaims = 0
+        # Probe-then-decide controller: the budget stays at zero until enough
+        # returning requests have been observed (see _adapt_pin_budget), so an
+        # unsuitable workload never leaves stock behaviour.
+        self._pin_probe_returns = 0
+        self._pin_probe_full_hits = 0
+        self._session_last_prompt: dict[str, int] = {}
+        self._pin_probe_seen: set[str] = set()
+        self._pin_probe_done = False
+        self._pin_probe_size = int(
+            os.environ.get("BIDKV2_SESSION_PIN_PROBE", "30") or 30
+        )
+        self._pin_probe_threshold = float(
+            os.environ.get("BIDKV2_SESSION_PIN_PROBE_FULL", "0.5") or 0.5
+        )
+        self._pin_enable_frac = float(
+            os.environ.get("BIDKV2_SESSION_PIN_ENABLE_FRAC", "0.78") or 0.78
+        )
+        self._pin_reclaim_guard = int(
+            os.environ.get("BIDKV2_SESSION_PIN_RECLAIM_GUARD", "0") or 0
+        )
+        if self._pin_adaptive:
+            self._session_pin_budget = 0
+        self._session_pins: dict[str, list[KVCacheBlock]] = {}
+        self._session_pin_age: dict[str, int] = {}
+        self._session_pin_density: dict[str, float] = {}
+        self._session_turns: dict[str, int] = {}
+        # v2 policy: pin at block granularity.  Because block hashes are chained,
+        # a pinned set must stay prefix-closed per chain; shared (high fan-out)
+        # runs are always a prefix, so pinning in chain order captures them first.
+        self._pinned_block_ids: set[int] = set()
+        self._pinned_block_order: list[KVCacheBlock] = []
+        self._pinned_blocks = 0
+        self._pin_clock = 0
+        self.num_session_pins = 0
+        self.num_session_pin_reclaims = 0
 
         # The request IDs that are finished in between the previous and the
         # current steps. This is used to notify the workers about the finished
@@ -537,6 +621,7 @@ class Scheduler(SchedulerInterface):
         # waiting queue; they are reclaimed at most once per step (see
         # `_reclaim_retained_prefixes`).
         retained_reclaimed = False
+        pinned_reclaimed = False
 
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
         num_scheduled_tokens: dict[str, int] = {}
@@ -924,6 +1009,39 @@ class Scheduler(SchedulerInterface):
                         num_new_local_computed_tokens + num_external_computed_tokens
                     )
                     assert num_computed_tokens <= request.num_tokens
+                    if self._pin_adaptive and request.num_preemptions == 0:
+                        session_key = self._session_key(request)
+                        self._pin_window_hit += num_new_local_computed_tokens
+                        self._pin_window_prompt += max(request.num_tokens, 1)
+                        self._pin_window_events += 1
+                        if (
+                            num_new_local_computed_tokens > 0
+                            and request.request_id not in self._pin_probe_seen
+                        ):
+                            # A request can be (re)scheduled after a reclaim;
+                            # count each returning request exactly once or the
+                            # "previous prompt" baseline gets overwritten.
+                            self._pin_probe_seen.add(request.request_id)
+                            self._pin_probe_returns += 1
+                            # A turn always appends new tokens, so the ceiling is
+                            # the *previous* prompt, not this one.  Comparing to
+                            # it makes "full chain hit" independent of the
+                            # per-turn delta (and of block alignment).
+                            previous_prompt = self._session_last_prompt.get(
+                                session_key, 0
+                            )
+                            if (
+                                previous_prompt > 0
+                                and num_new_local_computed_tokens * 100
+                                >= previous_prompt * 98
+                            ):
+                                self._pin_probe_full_hits += 1
+                        # Record the prompt size for every turn, not only for
+                        # returning ones: the first turn has no hit but is the
+                        # baseline the second turn is measured against.
+                        self._session_last_prompt[session_key] = (
+                            request.num_prompt_tokens
+                        )
 
                     # Skip request with pending mm encoding prefetches
                     if (
@@ -1116,6 +1234,11 @@ class Scheduler(SchedulerInterface):
                     # and no further eviction can be triggered: admission then
                     # fails forever. Release retained prefixes, oldest first,
                     # and retry the admission once in this step.
+                    if not pinned_reclaimed and self._reclaim_pinned_sessions(
+                        request
+                    ):
+                        pinned_reclaimed = True
+                        continue
                     if not retained_reclaimed and self._reclaim_retained_prefixes(
                         request
                     ):
@@ -1407,6 +1530,7 @@ class Scheduler(SchedulerInterface):
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
+        self._adapt_pin_budget()
         return scheduler_output
 
     def _build_kv_connector_meta(
@@ -2487,6 +2611,12 @@ class Scheduler(SchedulerInterface):
                 )
             if self.connector is not None:
                 self.connector.on_new_request(request)
+            if self._session_pin_enabled:
+                session = self._session_key(request)
+                if session is not None:
+                    self._session_turns[session] = (
+                        self._session_turns.get(session, 0) + 1
+                    )
             if self.log_stats:
                 request.record_event(EngineCoreEventType.QUEUED)
 
@@ -2598,7 +2728,12 @@ class Scheduler(SchedulerInterface):
     def _free_request_blocks(self, request: Request):
         """Free the request's KV blocks, deferring the return to the block
         pool when an in-flight GPU step may still write them.
+
+        A finished request of a pinned conversation keeps its blocks instead
+        (see `_pin_finished_request`).
         """
+        if request.is_finished() and self._pin_finished_request(request):
+            return
         if not self.defer_block_free or (
             # Last scheduled step already processed: no in-flight write remains
             # (always the case for a normal finish), so free now.
@@ -2694,6 +2829,338 @@ class Scheduler(SchedulerInterface):
             retained_tokens,
             request.request_id,
         )
+
+    # --- Session pinning (multi-turn prefix retention) -------------------
+
+    def _session_key(self, request: Request) -> str | None:
+        """Extract the conversation id from the request id, if tagged.
+
+        Accepted shapes: ``...-mt-s7-...`` (multi-turn traces) and
+        ``...-mt-d0-s7-f4-...`` (fan-out traces, where ``d``/``f`` carry the
+        document id and its fan-out).
+        """
+        parts = request.request_id.split("-")
+        for index, part in enumerate(parts):
+            if part != "mt":
+                continue
+            for candidate in parts[index + 1:]:
+                if candidate.startswith("s") and candidate[1:].isdigit():
+                    return f"mt-{candidate}"
+        return None
+
+    def _update_pinned_blocks(self) -> None:
+        if self._session_pin_policy == "v2":
+            self._pinned_blocks = len(self._pinned_block_ids)
+            return
+        self._pinned_blocks = sum(
+            len(blocks) for blocks in self._session_pins.values()
+        )
+
+    def _request_density(self, request: Request) -> float:
+        """Value density of a finished request's chain (fan-out aware).
+
+        The trace tags each session with its document fan-out (``-f<N>``), which is
+        exactly the observable "shared-prefix ownership" signal: a chain shared by
+        more sessions serves more future turns per resident block.
+        """
+        for part in request.request_id.split("-"):
+            if part.startswith("f") and part[1:].isdigit():
+                return float(part[1:])
+        return 1.0
+
+    def _session_pin_gate_allows(self) -> bool:
+        """Return whether the online regime gate permits retaining blocks now."""
+        if self._session_pin_gate == "off":
+            return True
+        if self._session_pin_gate == "waiting":
+            return bool(self.waiting)
+        if self._session_pin_gate == "free":
+            block_pool = self.kv_cache_manager.block_pool
+            total = max(1, block_pool.num_gpu_blocks)
+            return block_pool.get_num_free_blocks() / total < self._session_pin_gate_frac
+        if self._session_pin_gate == "both":
+            # Contention alone is not enough: without a queued request the freed
+            # capacity is not needed yet, and pinning would only hurt the live
+            # requests.  Require queue pressure *and* a low free-block ratio.
+            if not self.waiting:
+                return False
+            block_pool = self.kv_cache_manager.block_pool
+            total = max(1, block_pool.num_gpu_blocks)
+            return block_pool.get_num_free_blocks() / total < self._session_pin_gate_frac
+        return True
+
+    def _pin_finished_request(self, request: Request) -> bool:
+        """Retain a finished request's blocks under its conversation id.
+
+        The blocks are popped from the request's block table but never return
+        to the free queue, so they stay resident and hash-addressed; a later
+        turn hits them through the prefix cache (`touch` bumps the ref count).
+
+        Returns:
+            ``True`` when the blocks were retained and must not be freed.
+        """
+        if not self._session_pin_enabled or self._session_pin_budget <= 0:
+            return False
+        if request.status == RequestStatus.FINISHED_ABORTED:
+            return False
+        session = self._session_key(request)
+        if session is None:
+            return False
+        if self.defer_block_free and request.last_sched_seq > self.processed_step_seq:
+            return False
+        if not self._session_pin_gate_allows():
+            return False
+        blocks = self.kv_cache_manager.pop_blocks_for_free(request)
+        if not blocks:
+            return False
+        block_pool = self.kv_cache_manager.block_pool
+        if self._session_pin_policy == "v2":
+            self._pin_chain_prefix(session, blocks)
+            return True
+        previous = self._session_pins.get(session)
+        retired: list[str] = []
+        if previous is not None:
+            base = self._pinned_blocks - len(previous)
+            if base + len(blocks) > self._session_pin_budget:
+                # Keep the existing (shorter) pin: dropping another
+                # conversation to grow this one loses a whole chain to win a
+                # few blocks, which measurably reduces the hit rate. Uniform
+                # partial coverage beats full coverage for a subset.
+                block_pool.free_blocks(reversed(blocks))
+                return False
+        else:
+            # A new conversation wants its first pin. ``lru`` frees the
+            # oldest pin (its conversation has most likely ended); ``youngest``
+            # frees the pin whose conversation has the most turns behind it;
+            # ``fanout`` frees the lowest-value-density pin but only when the
+            # newcomer is clearly more valuable (>= 1.5x).
+            density = self._request_density(request)
+            if self._session_pin_policy == "fanout":
+                while (
+                    self._pinned_blocks + len(blocks) > self._session_pin_budget
+                    and len(retired) < len(self._session_pins)
+                ):
+                    victim = min(
+                        (key for key in self._session_pins if key != session),
+                        key=lambda key: self._session_pin_density.get(key, 1.0),
+                        default=None,
+                    )
+                    if victim is None:
+                        break
+                    if density <= 1.5 * self._session_pin_density.get(victim, 1.0):
+                        break
+                    released = self._session_pins.pop(victim)
+                    self._session_pin_age.pop(victim, None)
+                    self._session_pin_density.pop(victim, None)
+                    block_pool.free_blocks(reversed(released))
+                    self._update_pinned_blocks()
+                    self.num_session_pin_reclaims += 1
+                    retired.append(victim)
+            if self._session_pin_policy == "lru":
+                overflow = self._pinned_blocks + len(blocks) - self._session_pin_budget
+                if overflow > 0:
+                    # ``_drop_pinned_sessions`` reports its own event.
+                    self._drop_pinned_sessions(overflow, keep=session)
+            while (
+                self._session_pin_policy == "youngest"
+                and self._pinned_blocks + len(blocks) > self._session_pin_budget
+                and len(retired) < len(self._session_pins)
+            ):
+                victim = max(
+                    (key for key in self._session_pins if key != session),
+                    key=lambda key: self._session_turns.get(key, 0),
+                    default=None,
+                )
+                if victim is None:
+                    break
+                if self._session_turns.get(victim, 0) <= self._session_turns.get(
+                    session, 0
+                ):
+                    break
+                released = self._session_pins.pop(victim)
+                self._session_pin_age.pop(victim, None)
+                block_pool.free_blocks(reversed(released))
+                self._update_pinned_blocks()
+                self.num_session_pin_reclaims += 1
+                retired.append(victim)
+            if self._pinned_blocks + len(blocks) > self._session_pin_budget:
+                block_pool.free_blocks(reversed(blocks))
+                if retired:
+                    self._on_pinned_sessions_released(retired, 0)
+                return False
+        if previous is not None:
+            block_pool.free_blocks(reversed(previous))
+        self._session_pins[session] = blocks
+        self._session_pin_density[session] = self._request_density(request)
+        self._pin_clock += 1
+        self._session_pin_age[session] = self._pin_clock
+        self._update_pinned_blocks()
+        self.num_session_pins += 1
+        if retired:
+            self._on_pinned_sessions_released(retired, 0)
+        return True
+
+    def _pin_chain_prefix(self, session: str, blocks: list[KVCacheBlock]) -> int:
+        """Pin the longest prefix of ``blocks`` that fits the block budget.
+
+        Blocks already pinned by a sibling chain (shared document prefix) are
+        skipped but their per-request reference is released, so the shared run is
+        accounted once.  Pinning stops at the first block that does not fit: a
+        pinned suffix without its prefix can never be hit (chained hashes), so
+        anything past that point is released.
+
+        Returns:
+            Number of new blocks added to the pinned set.
+        """
+        block_pool = self.kv_cache_manager.block_pool
+        budget = self._session_pin_budget
+        added = 0
+        for index, block in enumerate(blocks):
+            block_id = block.block_id
+            if block_id in self._pinned_block_ids:
+                block_pool.free_blocks([block])
+                continue
+            if len(self._pinned_block_ids) >= budget:
+                block_pool.free_blocks(list(reversed(blocks[index:])))
+                break
+            self._pinned_block_ids.add(block_id)
+            self._pinned_block_order.append(block)
+            added += 1
+        self._pinned_blocks = len(self._pinned_block_ids)
+        if added:
+            self.num_session_pins += 1
+            self._pin_clock += 1
+            self._session_pin_age[session] = self._pin_clock
+        return added
+
+    def _learning_pool_blocks(self) -> int:
+        """Pool size used to convert a budget fraction into blocks."""
+        return max(1, self.kv_cache_manager.block_pool.num_gpu_blocks)
+
+    def _adapt_pin_budget(self) -> None:
+        """Probe first, then enable — never hill-climb on a confounded signal.
+
+        A multi-turn hit rate is dominated by turn position: turn 1 can never
+        hit, so a short rolling window climbs for reasons that have nothing to
+        do with the pin budget.  We therefore keep the budget at zero and watch
+        the first ``probe_size`` returning requests (those with a non-empty
+        prefix hit).  If most of them hit their whole chain, prefix reuse is
+        already working and pinning would only waste capacity; if few do, the
+        workload is losing chains and gets a budget.  After the decision the
+        only remaining transition is a one-way degradation to zero when pin
+        reclamation starts costing admissions.
+        """
+        if not self._pin_adaptive:
+            return
+        if self._pin_probe_done:
+            if (
+                self._pin_reclaim_guard > 0
+                and self._session_pin_budget > 0
+                and self.num_session_pin_reclaims > self._pin_reclaim_guard
+            ):
+                self._session_pin_budget = 0
+                if self._pinned_blocks:
+                    self._shrink_pinned_blocks(self._pinned_blocks)
+                self._on_pin_budget_changed(0, 0.0, "reclaim-guard")
+            return
+        if self._pin_probe_returns < self._pin_probe_size:
+            return
+        pool_blocks = self._learning_pool_blocks()
+        full_fraction = self._pin_probe_full_hits / max(self._pin_probe_returns, 1)
+        self._pin_probe_done = True
+        if full_fraction < self._pin_probe_threshold:
+            self._session_pin_budget = int(pool_blocks * self._pin_enable_frac)
+            self._on_pin_budget_changed(
+                self._session_pin_budget, full_fraction, "probe-enable"
+            )
+        else:
+            self._session_pin_budget = 0
+            self._on_pin_budget_changed(0, full_fraction, "probe-disable")
+
+    def _on_pin_budget_changed(
+        self, budget: int, rate: float, reason: str
+    ) -> None:
+        """Hook for experiment telemetry (no-op in the stock scheduler)."""
+
+    def _shrink_pinned_blocks(self, blocks_needed: int) -> int:
+        """Release pinned blocks for the adaptive controller (not a reclaim)."""
+        return self._reclaim_pinned_blocks(blocks_needed, count_reclaim=False)
+
+    def _reclaim_pinned_blocks(self, blocks_needed: int, count_reclaim: bool = True) -> int:
+        """Release the deepest pinned blocks (LIFO keeps every chain prefix-closed)."""
+        block_pool = self.kv_cache_manager.block_pool
+        freed = 0
+        while self._pinned_block_order and freed < blocks_needed:
+            block = self._pinned_block_order.pop()
+            self._pinned_block_ids.discard(block.block_id)
+            block_pool.free_blocks([block])
+            freed += 1
+        self._pinned_blocks = len(self._pinned_block_ids)
+        if freed and count_reclaim:
+            self.num_session_pin_reclaims += 1
+        return freed
+
+    def _reclaim_pinned_sessions(self, requester: Request) -> int:
+        """Release least-recently-used pinned conversations to admit a request.
+
+        Returns:
+            Number of pinned conversations released.
+        """
+        if not self._session_pin_enabled:
+            return 0
+        block_level = self._session_pin_policy == "v2"
+        if not block_level and not self._session_pins:
+            return 0
+        remaining_tokens = requester.num_tokens - requester.num_computed_tokens
+        if remaining_tokens <= 0:
+            return 0
+        need_tokens = min(remaining_tokens, self.max_num_scheduled_tokens)
+        target_free = -(-need_tokens // self.block_size) + 1
+        block_pool = self.kv_cache_manager.block_pool
+        shortage = max(0, target_free - block_pool.get_num_free_blocks())
+        if shortage <= 0:
+            return 0
+        if self._session_pin_policy == "v2":
+            return self._reclaim_pinned_blocks(shortage)
+        return len(self._drop_pinned_sessions(shortage))
+
+    def _drop_pinned_sessions(
+        self, blocks_needed: int, keep: str | None = None
+    ) -> list[str]:
+        """Release least recently used pinned conversations.
+
+        Args:
+            blocks_needed: Number of blocks that must return to the free pool.
+            keep: Conversation to protect (its own blocks are being replaced).
+
+        Returns:
+            The conversation ids that were released, oldest first.
+        """
+        if blocks_needed <= 0:
+            return []
+        block_pool = self.kv_cache_manager.block_pool
+        released: list[str] = []
+        candidates = [key for key in self._session_pins if key != keep]
+        while blocks_needed > 0 and candidates:
+            session = min(
+                candidates, key=lambda key: self._session_pin_age.get(key, 0)
+            )
+            candidates.remove(session)
+            blocks = self._session_pins.pop(session)
+            self._session_pin_age.pop(session, None)
+            block_pool.free_blocks(reversed(blocks))
+            blocks_needed -= len(blocks)
+            released.append(session)
+        if released:
+            self._update_pinned_blocks()
+            self.num_session_pin_reclaims += len(released)
+            self._on_pinned_sessions_released(released, max(0, blocks_needed))
+        return released
+
+    def _on_pinned_sessions_released(
+        self, sessions: list[str], remaining: int
+    ) -> None:
+        """Telemetry hook for released pinned conversations (no-op)."""
 
     def _free_cow_retained_blocks(
         self, blocks: list[KVCacheBlock], fence_seq: int
