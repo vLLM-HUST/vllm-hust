@@ -18,7 +18,7 @@ def test_reject_output_format(value, options):
 @pytest.mark.parametrize("encoding", [None, "float", "base64"])
 def test_embedding_encoding_format(encoding):
     options = {} if encoding is None else {"encoding_format": encoding}
-    request = TypeAdapter(EmbeddingRequest).validate_python(
+    request: EmbeddingRequest = TypeAdapter(EmbeddingRequest).validate_python(
         {"input": ["hello"], **options}
     )
     assert request.encoding_format == (encoding or "float")

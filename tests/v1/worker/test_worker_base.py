@@ -30,6 +30,8 @@ class ConflictingExtension:
 
 
 class RetryExtension:
+    events: list[str]
+
     def destroy_worker_extension(self):
         self.events.append("attempt")
         if self.events.count("attempt") == 1:
