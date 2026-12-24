@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+from contextlib import suppress
+from contextvars import ContextVar
 
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.background import BackgroundTask
+from starlette.requests import ClientDisconnect
 
 from vllm.entrypoints.generate.base.protocol import StreamOptions
 from vllm.entrypoints.serve.utils import api_utils
@@ -249,6 +253,206 @@ async def test_stream_releases_load_after_listener_handoff(stop):
             assert streaming.is_set() == (stop == "disconnect")
         assert readers == 0
         assert app.state.server_load_metrics == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["tie", "late", "read_error", "shutdown"])
+async def test_abandoned_open_stream_is_closed_before_return(reason):
+    started = asyncio.Event()
+    closed = []
+
+    async def body():
+        try:
+            yield b"primed"
+            yield b"never sent"
+        finally:
+            closed.append(True)
+
+    stream = body()
+    assert await anext(stream) == b"primed"
+
+    async def receive():
+        await started.wait()
+        if reason == "read_error":
+            raise OSError("failed read")
+        if reason == "shutdown":
+            await asyncio.Future()
+        return {"type": "http.disconnect"}
+
+    @api_utils.with_cancellation
+    async def handler(raw_request: Request):
+        started.set()
+        if reason != "tie":
+            with suppress(asyncio.CancelledError):
+                await asyncio.Future()
+        return StreamingResponse(stream)
+
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(
+            handler(raw_request=Request({"type": "http"}, receive))
+        )
+        await started.wait()
+        if reason == "shutdown":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        elif reason == "read_error":
+            with pytest.raises(OSError, match="failed read"):
+                await task
+        else:
+            assert (await task).body == b""
+        assert closed == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "failure", "disconnect"])
+async def test_cleanup_error_keeps_original_http_outcome(outcome, caplog_vllm):
+    ready = asyncio.Event()
+
+    async def receive():
+        ready.set()
+        if outcome == "disconnect":
+            return {"type": "http.disconnect"}
+        try:
+            await asyncio.Future()
+        finally:
+            raise RuntimeError("listener failed")
+
+    @api_utils.with_cancellation
+    async def handler(raw_request: Request):
+        await ready.wait()
+        if outcome == "disconnect":
+            try:
+                await asyncio.Future()
+            finally:
+                raise RuntimeError("handler failed")
+        if outcome == "failure":
+            raise ValueError("original")
+        return "ok"
+
+    req = Request({"type": "http"}, receive)
+    async with asyncio.timeout(5):
+        if outcome == "failure":
+            with pytest.raises(ValueError, match="original"):
+                await handler(raw_request=req)
+        elif outcome == "disconnect":
+            assert (await handler(raw_request=req)).body == b""
+        else:
+            assert await handler(raw_request=req) == "ok"
+    source = "handler" if outcome == "disconnect" else "listener"
+    assert (
+        caplog_vllm.messages.count(f"HTTP {source} cleanup failed: RuntimeError") == 1
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "idle",
+        "send_error",
+        "swallowed",
+        "cleanup_error",
+        "complete",
+        "late_error",
+        "late_disconnect",
+    ],
+)
+async def test_asgi24_stream_lifetime(mode, caplog_vllm):
+    app = FastAPI()
+    app.state.enable_server_load_tracking = True
+    app.state.server_load_metrics = 3
+    sent = []
+    first = asyncio.Event()
+    closed = []
+    readers = set()
+    completed: list[bool] = []
+    context: ContextVar[bool] = ContextVar("stream")
+
+    async def body():
+        token = context.set(True)
+        try:
+            yield b"first"
+            if mode == "complete":
+                return
+            if mode.startswith("late_"):
+                raise ValueError("writer failed")
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                if mode == "swallowed":
+                    yield b"late"
+                else:
+                    raise
+        finally:
+            context.reset(token)
+            closed.append(app.state.server_load_metrics)
+            if mode == "cleanup_error":
+                raise RuntimeError("private cleanup detail")
+
+    stream = body()
+
+    @app.get("/")
+    @api_utils.with_cancellation
+    @api_utils.load_aware_call
+    async def handler(raw_request: Request):
+        return StreamingResponse(
+            stream, background=BackgroundTask(completed.append, True)
+        )
+
+    async def receive():
+        current = asyncio.current_task()
+        assert current is not None
+        readers.add(current)
+        try:
+            await first.wait()
+        except asyncio.CancelledError:
+            if mode == "late_error":
+                raise RuntimeError("listener failed") from None
+            if mode != "late_disconnect":
+                raise
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if "body" in message:
+            sent.append(message["body"])
+            if mode == "send_error":
+                raise OSError("peer closed")
+            if not mode.startswith("late_") and (
+                mode != "complete" or not message.get("more_body")
+            ):
+                first.set()
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "path": "/",
+        "method": "GET",
+        "headers": [],
+        "query_string": b"",
+    }
+    async with asyncio.timeout(2):
+        if mode == "complete":
+            await app(scope, receive, send)
+        elif mode.startswith("late_"):
+            with pytest.raises(ValueError, match="writer failed"):
+                await app(scope, receive, send)
+            assert caplog_vllm.messages.count(
+                "HTTP listener cleanup failed: RuntimeError"
+            ) == int(mode == "late_error")
+        else:
+            with pytest.raises(ClientDisconnect):
+                await app(scope, receive, send)
+    assert sent == ([b"first", b""] if mode == "complete" else [b"first"])
+    assert completed == ([True] if mode == "complete" else [])
+    if mode == "cleanup_error":
+        assert (
+            caplog_vllm.messages.count("HTTP stream cleanup failed: RuntimeError") == 1
+        )
+        assert "private cleanup detail" not in caplog_vllm.text
+    assert closed == [4]
+    assert app.state.server_load_metrics == 3
+    assert len(readers) == 1 and all(reader.done() for reader in readers)
 
 
 @pytest.mark.parametrize(

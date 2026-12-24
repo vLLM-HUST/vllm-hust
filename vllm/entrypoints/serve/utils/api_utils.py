@@ -3,6 +3,7 @@
 
 import asyncio
 import functools
+import inspect
 from contextlib import suppress
 from http import HTTPStatus
 from typing import Any
@@ -13,6 +14,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 from starlette.background import BackgroundTask, BackgroundTasks
+from starlette.types import Send
 
 from vllm.entrypoints.generate.base.protocol import StreamOptions
 from vllm.entrypoints.openai.models.protocol import LoRAModulePath
@@ -30,11 +32,7 @@ async def listen_for_disconnect(request: Request) -> None:
             return
 
 
-async def _drain_request_tasks(tasks: tuple[asyncio.Task, ...]) -> None:
-    # Finish cleanup before handing receive to a streaming response.
-    for task in tasks:
-        if not task.done():
-            task.cancel()
+async def _join_tasks(*tasks: asyncio.Future) -> None:
     cleanup = asyncio.gather(*tasks, return_exceptions=True)
     try:
         await asyncio.shield(cleanup)
@@ -46,6 +44,111 @@ async def _drain_request_tasks(tasks: tuple[asyncio.Task, ...]) -> None:
                 with suppress(asyncio.CancelledError):
                     await asyncio.shield(cleanup)
         raise
+
+
+async def _drain_request_tasks(*tasks: asyncio.Task) -> None:
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    await _join_tasks(*tasks)
+
+
+def _report_secondary(name: str, task: asyncio.Future) -> None:
+    if not task.cancelled() and (error := task.exception()) is not None:
+        if not isinstance(error, Exception):
+            raise error
+        logger.error("HTTP %s cleanup failed: %s", name, type(error).__name__)
+
+
+async def _close_stream(response: StreamingResponse) -> None:
+    # A send failure can strand an async generator at yield. A discarded
+    # response may already have been primed by the handler.
+    iterator = response.body_iterator
+    if inspect.isasyncgen(iterator) and iterator.ag_frame is not None:
+        closing = asyncio.ensure_future(iterator.aclose())
+        try:
+            await _join_tasks(closing)
+        finally:
+            _report_secondary("stream", closing)
+
+
+class _WatchedStream(StreamingResponse):
+    """ASGI 2.4 relies on send errors, but an idle producer may never send."""
+
+    def __init__(self, response: StreamingResponse, peer: asyncio.Task | Request):
+        super().__init__(
+            response.body_iterator,
+            status_code=response.status_code,
+            media_type=response.media_type,
+            background=response.background,
+        )
+        self.raw_headers = response.raw_headers
+        self.peer = peer
+
+    async def stream_response(self, send: Send) -> None:
+        # Direct calls without a request stack can only own a task during send.
+        listener = (
+            asyncio.create_task(listen_for_disconnect(self.peer))
+            if isinstance(self.peer, Request)
+            else self.peer
+        )
+        closing = False
+        stopping = False
+
+        async def send_if_connected(message):
+            if stopping or listener.done():
+                raise asyncio.CancelledError
+            await send(message)
+            # A completed final send can itself wake receive(). It must
+            # still run the ordinary response background tasks.
+            if message.get("more_body", True) and (stopping or listener.done()):
+                raise asyncio.CancelledError
+
+        async def write():
+            nonlocal closing
+            try:
+                await super(_WatchedStream, self).stream_response(send_if_connected)
+            finally:
+                # Keep generator finalizers in their original context.
+                closing = True
+                if inspect.isasyncgen(self.body_iterator):
+                    try:
+                        await self.body_iterator.aclose()
+                    except Exception as exc:
+                        logger.error(
+                            "HTTP stream cleanup failed: %s", type(exc).__name__
+                        )
+
+        writer = asyncio.create_task(write())
+        interrupted = None
+        try:
+            done, _ = await asyncio.wait(
+                (writer, listener), return_when=asyncio.FIRST_COMPLETED
+            )
+        except asyncio.CancelledError as exc:
+            interrupted = exc
+            done = set()
+
+        stopping = True
+        if not closing:
+            writer.cancel()
+        listener.cancel()
+        try:
+            await _join_tasks(writer, listener)
+        except asyncio.CancelledError as exc:
+            interrupted = interrupted or exc
+
+        if interrupted is not None:
+            _report_secondary("listener", listener)
+            _report_secondary("stream", writer)
+            raise interrupted
+        if writer in done and (not writer.cancelled() or listener not in done):
+            _report_secondary("listener", listener)
+            return writer.result()
+        _report_secondary("stream", writer)
+        listener.result()
+        # Starlette translates a failed write into ClientDisconnect.
+        raise OSError("Peer disconnected")
 
 
 def with_cancellation(handler_func):
@@ -65,9 +168,8 @@ def with_cancellation(handler_func):
     all incoming messages for the request while it looks for a disconnect
     message.
 
-    In the case where a `StreamingResponse` is returned by the handler, this
-    wrapper will stop listening for disconnects and instead the response object
-    will start listening for disconnects.
+    On ASGI 2.4 and later the native stream keeps the request listener.
+    Earlier versions hand off to Starlette's own disconnect listener.
     """
 
     # Functools.wraps is required for this wrapper to appear to fastapi as a
@@ -81,42 +183,73 @@ def with_cancellation(handler_func):
         cancellation_task = asyncio.create_task(listen_for_disconnect(request))
 
         tasks = (handler_task, cancellation_task)
+        stack = request.scope.get("fastapi_inner_astack")
+        interrupted = None
         try:
-            try:
-                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            finally:
-                await _drain_request_tasks(tasks)
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError as exc:
+            interrupted = exc
+            done = set()
 
-            # A receive can finish with a disconnect while being cancelled.
-            disconnected = not cancellation_task.cancelled()
-            if disconnected:
-                cancellation_task.result()
-        except BaseException as primary:
-            # Preserve shutdown or receive errors without losing cleanup failures.
-            for name, task in (
-                ("handler", handler_task),
-                ("listener", cancellation_task),
-            ):
-                if task.done() and not task.cancelled():
-                    error = task.exception()
-                    if error is not None and error is not primary:
-                        logger.error(
-                            "HTTP %s cleanup failed: %s", name, type(error).__name__
-                        )
-            raise
+        # Transfer only native responses whose lifetime FastAPI owns. Its
+        # request stack also runs if the response is never called.
+        if (
+            stack is not None
+            and cancellation_task not in done
+            and handler_task in done
+            and not handler_task.cancelled()
+            and handler_task.exception() is None
+            and type(response := handler_task.result()) is StreamingResponse
+        ):
+            spec = request.scope.get("asgi", {}).get("spec_version", "2.0")
+            if tuple(map(int, spec.split("."))) >= (2, 4):
+                stack.push_async_callback(_close_stream, response)
+                stack.push_async_callback(_drain_request_tasks, cancellation_task)
+                return _WatchedStream(response, cancellation_task)
 
-        if handler_task in done:
-            response = handler_task.result()
-            if disconnected and isinstance(response, StreamingResponse):
-                # The listener already consumed the disconnect. Do not start
-                # another listener or advance a stream for a departed client.
-                return Response(background=response.background)
-            return response
-        if not handler_task.cancelled():
-            # Surface cleanup failures, but discard a late return value.
-            handler_task.result()
-        # An empty response skips response_model validation.
-        return Response()
+        try:
+            await _drain_request_tasks(*tasks)
+        except asyncio.CancelledError as exc:
+            interrupted = interrupted or exc
+
+        # A late receive error during cleanup must not replace the
+        # handler's result. A disconnect observed during cleanup still
+        # prevents handing a stream to a departed client.
+        disconnected = (
+            not cancellation_task.cancelled() and cancellation_task.exception() is None
+        )
+        failed_read = cancellation_task in done and not disconnected
+        succeeded = not handler_task.cancelled() and handler_task.exception() is None
+        response = handler_task.result() if succeeded else None
+        abandoned = interrupted is not None or failed_read or disconnected
+        if isinstance(response, StreamingResponse):
+            if abandoned:
+                try:
+                    await _close_stream(response)
+                except asyncio.CancelledError as exc:
+                    interrupted = interrupted or exc
+            elif stack is not None:
+                stack.push_async_callback(_close_stream, response)
+
+        if interrupted is not None or cancellation_task not in done:
+            _report_secondary("listener", cancellation_task)
+        if abandoned:
+            _report_secondary("handler", handler_task)
+        if interrupted is not None:
+            raise interrupted
+        if failed_read:
+            cancellation_task.result()
+        if disconnected:
+            if handler_task in done and succeeded:
+                if isinstance(response, StreamingResponse):
+                    return Response(background=response.background)
+                return response
+            return Response()
+        if stack is None and type(response) is StreamingResponse:
+            spec = request.scope.get("asgi", {}).get("spec_version", "2.0")
+            if tuple(map(int, spec.split("."))) >= (2, 4):
+                return _WatchedStream(response, request)
+        return handler_task.result()
 
     return wrapper
 
