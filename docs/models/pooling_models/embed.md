@@ -183,6 +183,10 @@ you can use the [official OpenAI Python client](https://github.com/openai/openai
 
 Code example: [examples/pooling/embed/openai_embedding_client.py](../../../examples/pooling/embed/openai_embedding_client.py)
 
+Use `encoding_format` to select the representation. For example, `"float"`
+returns JSON numbers and `"base64"` returns encoded data. The endpoint rejects
+`output_format` even when the request also supplies `encoding_format`.
+
 #### Completion Parameters
 
 The following Classification API parameters are supported:

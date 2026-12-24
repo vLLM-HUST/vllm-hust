@@ -156,13 +156,23 @@ class EmbeddingBatchChatInputRequest(EmbeddingBatchChatRequest):
         return normalized
 
 
+def _validate_embedding_parameters(data: Any) -> Any:
+    data = reject_removed_pooling_parameters(data)
+    if isinstance(data, dict) and "output_format" in data:
+        raise ValueError(
+            "Unsupported parameter 'output_format' for embeddings. "
+            "Use 'encoding_format' to choose the representation."
+        )
+    return data
+
+
 EmbeddingRequest: TypeAlias = Annotated[
     EmbeddingCompletionRequest
     | EmbeddingChatRequest
     | EmbeddingBatchChatRequest
     | EmbeddingChatInputRequest
     | EmbeddingBatchChatInputRequest,
-    BeforeValidator(reject_removed_pooling_parameters),
+    BeforeValidator(_validate_embedding_parameters),
 ]
 
 

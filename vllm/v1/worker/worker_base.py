@@ -253,6 +253,7 @@ class WorkerWrapperBase:
         self.worker: WorkerBase
         self.vllm_config: VllmConfig
         self._worker_extension_cls: type | None = None
+        self._sinks_drained: bool
 
         # Never wait on a callback that might be waiting for this caller.
         self._lifecycle_lock = Lock()
