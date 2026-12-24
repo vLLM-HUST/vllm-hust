@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+import time
+import weakref
 from contextlib import nullcontext
-from multiprocessing import connection
-from threading import Event
+from multiprocessing import connection, get_context
+from threading import Event, Lock
 from types import SimpleNamespace
 
 import pytest
@@ -167,9 +169,9 @@ def test_engine_core_process_shutdown_timeout(
     manager = object.__new__(CoreEngineProcManager)
     manager._request_shutdown_timeout = request_timeout
     manager.manager_stopped = Event()
-    manager.processes = [object()]
-    detach_results = iter((object(), None))
-    manager._finalizer = SimpleNamespace(detach=lambda: next(detach_results))
+    manager.processes = [get_context("spawn").Process()]
+    manager._shutdown_lock = Lock()
+    manager._finalizer = weakref.finalize(manager, lambda: None)
 
     shutdown_calls = []
     monkeypatch.setattr(
@@ -187,6 +189,7 @@ def test_engine_core_process_shutdown_timeout(
     manager.shutdown(timeout=manager_timeout)
 
     assert manager.manager_stopped.is_set()
+    assert not manager._finalizer.alive
     assert shutdown_calls == [(manager.processes, process_timeout)]
 
 
@@ -328,3 +331,62 @@ def test_wait_for_engine_startup_reports_watched_process_exit():
         exc_info.value
     )
     assert "Failed frontend proc(s): {'RustFrontend': 1}" in str(exc_info.value)
+
+
+def test_engine_partial_start_cleans_live_sibling(monkeypatch):
+    ctx = get_context("spawn")
+    sibling = ctx.Process(target=time.sleep, args=(10,))
+    failed = ctx.Process(target=time.sleep, args=(10,))
+
+    def fail_start():
+        raise OSError("start failed")
+
+    monkeypatch.setattr(failed, "start", fail_start)
+    processes = iter((sibling, failed))
+    monkeypatch.setattr(
+        engine_utils,
+        "get_mp_context",
+        lambda: SimpleNamespace(Process=lambda **kwargs: next(processes)),
+    )
+    config = SimpleNamespace(
+        shutdown_timeout=0,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1, assigned_physical_gpu_ids=None, numa_bind=False
+        ),
+    )
+    try:
+        with pytest.raises(OSError, match="start failed") as failure:
+            CoreEngineProcManager(2, 0, 0, config, True, "unused", object, False)
+        assert failure.value.__traceback__ is not None
+        assert sibling.exitcode is not None
+        assert failed.pid is None
+    finally:
+        if sibling.is_alive():
+            sibling.kill()
+        sibling.join(5)
+
+
+def test_engine_shutdown_retry_after_cleanup_failure(monkeypatch):
+    config = SimpleNamespace(
+        shutdown_timeout=0,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1, assigned_physical_gpu_ids=None, numa_bind=False
+        ),
+    )
+    # Zero ranks exercise manager ownership without launching an engine.
+    manager = CoreEngineProcManager(0, 0, 0, config, True, "unused", object, False)
+    calls = []
+
+    def cleanup(processes, timeout):
+        calls.append(timeout)
+        if len(calls) == 1:
+            raise OSError("termination failed")
+
+    monkeypatch.setattr(engine_utils, "shutdown", cleanup)
+    with pytest.raises(OSError, match="termination failed"):
+        manager.shutdown(timeout=1)
+    assert manager._finalizer.alive
+    manager.shutdown(timeout=2)
+    manager.shutdown(timeout=3)
+    assert calls == [1, 2]
+    assert not manager._finalizer.alive

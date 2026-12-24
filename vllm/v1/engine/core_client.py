@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
 from multiprocessing.queues import Queue
-from threading import Thread
+from threading import Lock, Thread
 from typing import Any, TypeAlias, TypeVar
 
 import msgspec
@@ -527,6 +527,7 @@ class BackgroundResources:
             )
         if self.coordinator is not None:
             self.coordinator.shutdown()
+            self.coordinator = None
 
         if isinstance(self.output_socket, zmq.asyncio.Socket):
             # Async case.
@@ -625,6 +626,7 @@ class MPClient(EngineCoreClient):
         # when the client is garbage collected, even if an
         # exception is raised mid-construction.
         self.resources = BackgroundResources(ctx=sync_ctx)
+        self._shutdown_lock = Lock()
         self._finalizer = weakref.finalize(self, self.resources)
         success = False
         try:
@@ -783,15 +785,20 @@ class MPClient(EngineCoreClient):
 
     def shutdown(self, timeout: float | None = None) -> None:
         """Shutdown engine manager under timeout and clean up resources."""
-        if self._finalizer.detach() is not None:
+        with self._shutdown_lock:
+            if not self._finalizer.alive:
+                return
+            self.resources.engine_dead = True
             timeout_str = "default" if timeout is None else f"{timeout}s"
             logger.info("[shutdown] MPClient: start timeout=%s", timeout_str)
             if self.resources.engine_manager is not None:
                 logger.info_once("[shutdown] MPClient: stopping engine manager")
                 self.resources.engine_manager.shutdown(timeout=timeout)
+                self.resources.engine_manager = None
                 logger.info_once("[shutdown] MPClient: engine manager stopped")
             logger.info_once("[shutdown] MPClient: cleaning up background resources")
             self.resources()
+            self._finalizer.detach()
             logger.info_once("[shutdown] MPClient: complete")
 
     def _format_exception(self, e: Exception) -> Exception:
