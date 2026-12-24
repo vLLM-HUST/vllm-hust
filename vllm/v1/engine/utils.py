@@ -346,13 +346,15 @@ class CoreEngineProcManager:
                         process_kind="EngineCore",
                     ):
                         proc.start()
-        except BaseException:
+        except BaseException as startup_error:
             # A process that never started has no exit code. Do not rely on
             # finalization: the startup traceback can keep this manager alive.
             try:
                 self.shutdown()
-            except Exception:
+            except Exception as cleanup_error:
                 logger.exception("Failed to roll back EngineCore startup")
+                if startup_error.__cause__ is None:
+                    raise startup_error from cleanup_error
             raise
         if self.finished_procs():
             self.shutdown()

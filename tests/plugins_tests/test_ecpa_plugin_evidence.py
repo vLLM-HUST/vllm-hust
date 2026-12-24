@@ -630,3 +630,39 @@ def test_general_plugin_shared_filter_allows_absent_platform(monkeypatch, select
     expected = ["factory"] if "demo" in selection.split(",") else []
     assert calls == expected
     assert len(endpoints) == len(expected)
+
+
+def test_general_plugin_nested_discovery_is_not_worker_readiness(monkeypatch):
+    from vllm.v1.worker.worker_base import WorkerWrapperBase
+
+    calls = []
+
+    def register():
+        plugins.load_general_plugins()
+        assert not plugins.plugins_loaded
+        config = SimpleNamespace(enable_trace_function_call_for_thread=lambda: None)
+        wrapper = WorkerWrapperBase()
+        try:
+            with pytest.raises(RuntimeError, match="initializ"):
+                wrapper.init_worker([{"vllm_config": config}])
+        finally:
+            wrapper.shutdown()
+        calls.append("registered")
+
+    entry = EntryPoint("one", "demo:register", lambda: register)
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda group: [entry])
+    plugins.load_general_plugins()
+    assert calls == ["registered"] and plugins.plugins_loaded
+
+
+def test_general_plugin_callback_can_join_competing_caller(monkeypatch):
+    def register():
+        contender = pool.submit(plugins.load_general_plugins)
+        with pytest.raises(RuntimeError, match="progress"):
+            contender.result(timeout=2)
+
+    entry = EntryPoint("one", "demo:register", lambda: register)
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda group: [entry])
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        plugins.load_general_plugins()
+    assert plugins.plugins_loaded

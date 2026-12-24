@@ -6,6 +6,7 @@ import ast
 import importlib.util
 import sys
 from pathlib import Path
+from threading import Lock, get_ident
 from types import SimpleNamespace
 
 import pytest
@@ -34,6 +35,7 @@ def shutdown_function(path, class_name, bus):
     )
     namespace = {
         "EventBus": bus,
+        "get_ident": get_ident,
         "logger": SimpleNamespace(
             debug_once=lambda *a: None,
             debug=lambda *a: None,
@@ -173,10 +175,13 @@ def test_worker_wrapper_drains_before_extension_and_device_teardown(failure):
                 raise OSError("device error")
 
     close = shutdown_function("vllm/v1/worker/worker_base.py", "WorkerWrapperBase", Bus)
-    wrapper = SimpleNamespace(worker=Worker(), _worker_extension_cls=Extension)
+    wrapper = SimpleNamespace(
+        worker=Worker(), _worker_extension_cls=Extension, _lifecycle_lock=Lock()
+    )
     if failure == "worker":
         with pytest.raises(OSError, match="device error"):
             close(wrapper)
     else:
         close(wrapper)
     assert seen == ["drain", "extension", "worker"]
+    assert not wrapper._lifecycle_lock.locked()

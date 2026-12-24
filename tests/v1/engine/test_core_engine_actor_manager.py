@@ -628,3 +628,195 @@ def test_mp_client_cleanup_after_startup_or_monitor_failure(
             assert closed == [True]
         finally:
             client.ctx.destroy(linger=0)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["shutdown", "cancel", "late", "reader", "send", "blocked", "closed", "duplicate"],
+)
+def test_async_utility_shutdown_ownership(monkeypatch, mode):
+    """Use a real local transport and an empty peer, without an engine."""
+    import asyncio
+    from contextlib import contextmanager
+
+    import msgspec
+    import zmq.asyncio
+
+    from vllm.v1.engine import EngineCoreOutputs, UtilityOutput, core_client, utils
+    from vllm.v1.engine.exceptions import EngineDeadError
+    from vllm.v1.serial_utils import MsgpackEncoder, UtilityResult
+
+    async def run():
+        with (
+            zmq.Context() as ctx,
+            ctx.socket(zmq.DEALER) as peer,
+            ctx.socket(zmq.PUSH) as output,
+        ):
+
+            @contextmanager
+            def launch(config, executor, log_stats, addresses):
+                peer.setsockopt(zmq.IDENTITY, b"\x00\x00")
+                peer.setsockopt(zmq.LINGER, 0)
+                output.setsockopt(zmq.LINGER, 0)
+                peer.connect(addresses.inputs[0])
+                output.connect(addresses.outputs[0])
+                peer.send(b"")
+                yield utils.CoreEngineLaunch(None, None, addresses, None)
+
+            endpoints = utils.EngineZmqBindAddresses(
+                ["tcp://127.0.0.1:0"], ["tcp://127.0.0.1:0"]
+            )
+            monkeypatch.setattr(
+                core_client, "get_engine_zmq_bind_addresses", lambda _: endpoints
+            )
+            monkeypatch.setattr(core_client, "launch_core_engines", launch)
+            monkeypatch.setattr(core_client, "VLLM_ENGINE_READY_TIMEOUT_S", 5)
+            config = _make_vllm_config()
+            config.parallel_config.data_parallel_index = 0
+            config.parallel_config.data_parallel_rank_local = None
+            config.parallel_config.local_engines_only = True
+            config.parallel_config.enable_fault_tolerance = False
+            config.model_config.multimodal_config = None
+            config.cache_config = SimpleNamespace()
+            client = core_client.AsyncMPClient(config, _DummyExecutor, False)
+            reader = client.resources.output_queue_task
+            requests = zmq.asyncio.Socket.shadow(peer)
+
+            def reply(call_id, value):
+                result = UtilityOutput(call_id, result=UtilityResult(value))
+                output.send_multipart(
+                    MsgpackEncoder().encode(EngineCoreOutputs(utility_output=result))
+                )
+
+            try:
+                if mode == "blocked":
+                    blocked = asyncio.get_running_loop().create_future()
+                    entered = asyncio.Event()
+
+                    def hold_send(*args, **kwargs):
+                        entered.set()
+                        return blocked
+
+                    monkeypatch.setattr(
+                        client.input_socket, "send_multipart", hold_send
+                    )
+                    job = asyncio.create_task(client.call_utility_async("integer"))
+                    await asyncio.wait_for(entered.wait(), 2)
+                    await asyncio.to_thread(client.shutdown, 1)
+                    with pytest.raises(EngineDeadError):
+                        await asyncio.wait_for(job, 2)
+                    assert blocked.cancelled()
+                elif mode == "closed":
+                    client.shutdown()
+                    with pytest.raises(EngineDeadError):
+                        await client.call_utility_async("integer")
+                elif mode == "send":
+                    client.input_socket.close(linger=0)
+                    with pytest.raises(zmq.ZMQError):
+                        await client.call_utility_async("integer")
+                else:
+                    job = asyncio.create_task(client.call_utility_async("integer"))
+                    frames = await asyncio.wait_for(requests.recv_multipart(), 3)
+                    call_id = msgspec.msgpack.decode(frames[1])[1]
+                    if mode == "shutdown":
+                        await asyncio.to_thread(client.shutdown, 1)
+                    elif mode == "reader":
+                        reader.cancel()
+                    elif mode == "cancel":
+                        job.cancel()
+                    elif mode == "duplicate":
+                        reply(call_id, 7)
+                        reply(call_id, 8)
+                        assert await asyncio.wait_for(job, 2) == 7
+                        job = asyncio.create_task(client.call_utility_async("next"))
+                        frames = await asyncio.wait_for(requests.recv_multipart(), 3)
+                        reply(msgspec.msgpack.decode(frames[1])[1], 7)
+                    else:
+                        reply(call_id + 1, 42)
+                        reply(call_id, 7)
+                    if mode in ("late", "duplicate"):
+                        assert await asyncio.wait_for(job, 2) == 7
+                    else:
+                        with pytest.raises(
+                            asyncio.CancelledError
+                            if mode == "cancel"
+                            else EngineDeadError
+                        ):
+                            await asyncio.wait_for(job, 2)
+                assert not client.utility_results
+            finally:
+                client.shutdown()
+                await asyncio.gather(reader, return_exceptions=True)
+                client.resources.ctx.destroy(linger=0)
+
+    asyncio.run(asyncio.wait_for(run(), 10))
+
+
+@pytest.mark.parametrize(
+    "mode", ["stopped", "wake_race", "close_race", "dropped", "queued"]
+)
+def test_background_resources_loop_shutdown(monkeypatch, mode):
+    import asyncio
+    import weakref
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Lock
+
+    import zmq.asyncio
+
+    from vllm.v1.engine.core_client import MPClient
+
+    loop = asyncio.SelectorEventLoop()
+    manager, coordinator = Mock(), Mock()
+    with zmq.asyncio.Context() as ctx, ctx.socket(zmq.PULL) as output:
+        resources = BackgroundResources(
+            ctx=ctx,
+            engine_manager=manager,
+            coordinator=coordinator,
+            output_socket=output,
+            output_queue_task=loop.create_future(),
+            utility_stop=loop.create_future() if mode != "close_race" else None,
+        )
+        client = MPClient.__new__(MPClient)
+        client.resources = resources
+        client._shutdown_lock = Lock()
+        client._finalizer = weakref.finalize(client, resources)
+        try:
+            if mode in ("wake_race", "close_race"):
+                # Loop stops and closes just before thread-safe dispatch.
+                with monkeypatch.context() as patch:
+
+                    def close_before_enqueue(*args):
+                        patch.undo()
+                        loop.close()
+                        raise RuntimeError("Event loop is closed")
+
+                    patch.setattr(loop, "is_running", lambda: True)
+                    patch.setattr(loop, "call_soon_threadsafe", close_before_enqueue)
+                    client.shutdown(timeout=1)
+            elif mode in ("queued", "dropped"):
+                # Stop after this iteration, leaving cross-thread callbacks queued.
+                with ThreadPoolExecutor(max_workers=1) as pool:
+
+                    def schedule():
+                        loop.stop()
+                        pool.submit(client.shutdown, 1).result(timeout=5)
+
+                    loop.call_soon(schedule)
+                    loop.run_forever()
+                assert not output.closed and not resources._transport_closed
+                assert client._finalizer.alive
+                if mode == "queued":
+                    loop.run_until_complete(asyncio.sleep(0))
+                    assert resources._transport_closed and output.closed
+                loop.close()
+                client.shutdown(timeout=1)
+            else:
+                client.shutdown(timeout=1)
+                loop.close()
+            assert output.closed and resources._transport_closed
+            assert not client._finalizer.alive
+            manager.shutdown.assert_called_once_with(timeout=1)
+            coordinator.shutdown.assert_called_once_with()
+        finally:
+            client._finalizer.detach()
+            loop.close()

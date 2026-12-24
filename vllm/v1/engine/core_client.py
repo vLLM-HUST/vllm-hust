@@ -32,7 +32,7 @@ from vllm.lora.request import LoRARequest
 from vllm.renderers import BaseRenderer
 from vllm.tasks import SupportedTask
 from vllm.tracing import instrument
-from vllm.utils.async_utils import in_loop
+from vllm.utils.async_utils import in_loop, run_in_loop
 from vllm.utils.network_utils import (
     close_sockets,
     get_open_zmq_inproc_path,
@@ -518,6 +518,8 @@ class BackgroundResources:
     engine_dead: bool = False
 
     _transport_closed: bool = False
+    _transport_close_pending: bool = False
+    utility_stop: asyncio.Future[None] | None = None
 
     def __call__(self) -> None:
         self.cleanup(envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS)
@@ -525,6 +527,21 @@ class BackgroundResources:
     def cleanup(self, timeout: float | None) -> None:
         """Attempt all independent stages, retaining failed stages for retry."""
         self.engine_dead = True
+        # Wake callers on their own event loop before the manager waits for
+        # processes. This signal is shared, never cancelled by individual calls.
+        stop = self.utility_stop
+        if stop is not None and not stop.done():
+            loop = stop.get_loop()
+            try:
+                if loop.is_running():
+                    run_in_loop(loop, stop.cancel)
+                elif not loop.is_closed():
+                    stop.cancel()
+            except RuntimeError:
+                # The loop can close between the check and dispatch. Losing
+                # this wakeup must not prevent independent cleanup stages.
+                if not loop.is_closed():
+                    logger.exception("Unable to wake utility calls during shutdown")
         error: Exception | None = None
         if self.engine_manager is not None:
             try:
@@ -551,15 +568,16 @@ class BackgroundResources:
                     logger.exception("Transport shutdown also failed")
                 else:
                     error = exc
-            else:
-                self._transport_closed = True
         if error is not None:
             raise error
 
     def _close_transport(self) -> None:
         if isinstance(self.output_socket, zmq.asyncio.Socket):
             # Async case.
-            loop = self.output_queue_task._loop if self.output_queue_task else None
+            owner = (
+                self.output_queue_task or self.stats_update_task or self.utility_stop
+            )
+            loop = owner.get_loop() if owner is not None else None
 
             sockets = (
                 self.output_socket,
@@ -571,25 +589,34 @@ class BackgroundResources:
 
             tasks = (self.output_queue_task, self.stats_update_task)
 
-            def close_sockets_and_tasks():
-                close_sockets(sockets)
-                for task in tasks:
-                    if task is not None and not task.done():
-                        with contextlib.suppress(Exception):
-                            task.cancel()
+            def close_sockets_and_tasks() -> None:
+                try:
+                    if self._transport_closed:
+                        return
+                    close_sockets(sockets)
+                    if loop is None or not loop.is_closed():
+                        for task in tasks:
+                            if task is not None and not task.done():
+                                with contextlib.suppress(Exception):
+                                    task.cancel()
+                    self._transport_closed = True
+                finally:
+                    self._transport_close_pending = False
 
-            if loop is not None and not loop.is_closed():
-                if in_loop(loop):
-                    close_sockets_and_tasks()
-                else:
+            if loop is not None and loop.is_running() and not in_loop(loop):
+                if self._transport_close_pending:
+                    return
+                self._transport_close_pending = True
+                try:
                     loop.call_soon_threadsafe(close_sockets_and_tasks)
-            else:
-                # Loop has been closed, try to clean up directly.
-                del tasks
-                del close_sockets_and_tasks
-                close_sockets(sockets)
-                del self.output_queue_task
-                del self.stats_update_task
+                    return
+                except RuntimeError:
+                    self._transport_close_pending = False
+                    if loop.is_running():
+                        raise
+            # A stopped loop can discard its queue on close. A retry must
+            # still release sockets even if a callback was queued earlier.
+            close_sockets_and_tasks()
         else:
             # Sync case.
 
@@ -604,6 +631,7 @@ class BackgroundResources:
                     shutdown_sender.connect(self.shutdown_path)
                     # Send shutdown signal.
                     shutdown_sender.send(b"")
+            self._transport_closed = True
 
         logger.debug_once("[shutdown] MPClient: background resource cleanup complete")
 
@@ -821,6 +849,9 @@ class MPClient(EngineCoreClient):
                 return
             logger.info("[shutdown] MPClient: start timeout=%s", timeout)
             self.resources.cleanup(timeout)
+            if not self.resources._transport_closed:
+                # Keep retry ownership until the loop actually closes sockets.
+                return
             self._finalizer.detach()
             logger.info_once("[shutdown] MPClient: complete")
 
@@ -1276,6 +1307,12 @@ class AsyncMPClient(MPClient):
                                 _self._engine_status[outputs.engine_index] = (
                                     outputs.utility_output.result.result
                                 )
+                        elif (
+                            outputs.utility_output.call_id >= 0
+                            and outputs.utility_output.call_id not in utility_results
+                        ):
+                            # The caller can leave before its reply arrives.
+                            logger.debug("Ignoring late or duplicate utility reply")
                         else:
                             _process_utility_output(
                                 outputs.utility_output, utility_results
@@ -1356,16 +1393,53 @@ class AsyncMPClient(MPClient):
     async def _call_utility_async(
         self, method: str, *args, engine: EngineIdentity
     ) -> Any:
+        self.ensure_alive()
+        self._ensure_output_queue_task()
+        reader = self.resources.output_queue_task
+        if reader is None or reader.done() or reader.cancelling():
+            raise EngineDeadError()
+        loop = asyncio.get_running_loop()
+        if reader.get_loop() is not loop:
+            raise RuntimeError("Utility call must run on the output reader loop")
+        if self.resources.utility_stop is None:
+            self.resources.utility_stop = loop.create_future()
+        stop = self.resources.utility_stop
         call_id = uuid.uuid1().int >> 64
-        future = asyncio.get_running_loop().create_future()
-        self.utility_results[call_id] = future
         message = (
             EngineCoreRequestType.UTILITY.value,
             *self.encoder.encode((self.client_index, call_id, method, args)),
         )
-        await self._send_input_message(message, engine)
-        self._ensure_output_queue_task()
-        return await future
+        self.ensure_alive()
+        if call_id in self.utility_results:
+            raise RuntimeError("Duplicate utility call ID")
+        reply = loop.create_future()
+        self.utility_results[call_id] = reply
+        sending = None
+        try:
+            sending = asyncio.ensure_future(self._send_input_message(message, engine))
+            if not sending.done():
+                await asyncio.wait(
+                    (sending, reply, reader, stop), return_when=asyncio.FIRST_COMPLETED
+                )
+            if not reply.done():
+                if reader.done() or stop.done():
+                    raise EngineDeadError()
+                sending.result()
+                await asyncio.wait(
+                    (reply, reader, stop), return_when=asyncio.FIRST_COMPLETED
+                )
+            if not reply.done():
+                raise EngineDeadError()
+            return reply.result()
+        finally:
+            if self.utility_results.get(call_id) is reply:
+                del self.utility_results[call_id]
+            for pending in (sending, reply):
+                if pending is not None:
+                    if not pending.done():
+                        pending.cancel()
+                    elif not pending.cancelled():
+                        pending.exception()  # Observe errors racing cancellation.
 
     async def get_supported_tasks_async(self) -> tuple[SupportedTask, ...]:
         return await self.call_utility_async("get_supported_tasks")

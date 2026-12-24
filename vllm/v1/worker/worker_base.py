@@ -4,6 +4,7 @@
 import os
 import weakref
 from collections.abc import Callable
+from threading import Lock, get_ident
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 import torch
@@ -253,38 +254,56 @@ class WorkerWrapperBase:
         self.vllm_config: VllmConfig
         self._worker_extension_cls: type | None = None
 
+        # Never wait on a callback that might be waiting for this caller.
+        self._lifecycle_lock = Lock()
+        self._closing_thread: int | None = None
+
     def shutdown(self) -> None:
-        worker = vars(self).get("worker")
         owner_pid = vars(self).get("_sink_owner_pid")
-        if worker is None and owner_pid is None:
+        # Ownership covers device and extension retries even after sink drain.
+        if owner_pid is not None and owner_pid != os.getpid():
             return
-        if owner_pid is not None and not self._sinks_drained:
-            if owner_pid != os.getpid():
+        if not self._lifecycle_lock.acquire(blocking=False):
+            if self._closing_thread == get_ident():
                 return
-            self._sink_users.discard(self)
-            if any(w._sink_owner_pid == owner_pid for w in self._sink_users):
+            raise RuntimeError("Worker initialization or shutdown in progress")
+        try:
+            self._closing_thread = get_ident()
+            owner_pid = vars(self).get("_sink_owner_pid")
+            worker = vars(self).get("worker")
+            if worker is None and owner_pid is None:
+                return
+            if owner_pid is not None and not self._sinks_drained:
+                self._sink_users.discard(self)
+                if any(w._sink_owner_pid == owner_pid for w in self._sink_users):
+                    self._sinks_drained = True
+            # Drain observers before device teardown. Retry only unfinished stages.
+            if not vars(self).get("_sinks_drained", False):
+                for result in EventBus.close_sinks():
+                    if isinstance(result, Exception):
+                        logger.warning("Event sink close failed: %r", result)
+                    else:
+                        logger.debug("Event sink close returned: %r", result)
                 self._sinks_drained = True
-        # Drain observers before device teardown. Retry only unfinished stages.
-        if not vars(self).get("_sinks_drained", False):
-            for result in EventBus.close_sinks():
-                if isinstance(result, Exception):
-                    logger.warning("Event sink close failed: %r", result)
+            if worker is None:
+                return
+            hook = getattr(self._worker_extension_cls, "destroy_worker_extension", None)
+            if callable(hook) and not vars(self).get("_extension_closed", False):
+                try:
+                    hook(worker)
+                except Exception:
+                    logger.exception("Worker extension destroy hook failed.")
                 else:
-                    logger.debug("Event sink close returned: %r", result)
-            self._sinks_drained = True
-        if worker is None:
-            return
-        hook = getattr(self._worker_extension_cls, "destroy_worker_extension", None)
-        if callable(hook) and not vars(self).get("_extension_closed", False):
-            try:
-                hook(worker)
-            except Exception:
-                logger.exception("Worker extension destroy hook failed.")
-            else:
-                self._extension_closed = True
-        if not vars(self).get("_device_closed", False):
-            worker.shutdown()
-            self._device_closed = True
+                    self._extension_closed = True
+            if not vars(self).get("_device_closed", False):
+                worker.shutdown()
+                self._device_closed = True
+            if not callable(hook) or vars(self).get("_extension_closed", False):
+                del self.worker
+                self._worker_extension_cls = None
+        finally:
+            self._closing_thread = None
+            self._lifecycle_lock.release()
 
     def update_environment_variables(
         self,
@@ -298,7 +317,17 @@ class WorkerWrapperBase:
         """Here we inject some common logic before initializing the worker.
         Arguments are passed to the worker class constructor.
         """
-        kwargs = all_kwargs[self.rpc_rank]
+        if not self._lifecycle_lock.acquire(blocking=False):
+            raise RuntimeError("Worker initialization or shutdown in progress")
+        try:
+            if "worker" in vars(self):
+                raise RuntimeError("Worker already initialized")
+            self._init_worker(all_kwargs)
+        finally:
+            self._lifecycle_lock.release()
+
+    def _init_worker(self, all_kwargs: list[dict[str, Any]]) -> None:
+        kwargs = all_kwargs[self.rpc_rank].copy()
 
         vllm_config: VllmConfig | None = kwargs.get("vllm_config")
         assert vllm_config is not None, (
@@ -308,12 +337,14 @@ class WorkerWrapperBase:
 
         vllm_config.enable_trace_function_call_for_thread()
 
-        from vllm.plugins import load_general_plugins
+        from vllm import plugins
 
         self._sink_owner_pid = os.getpid()
         self._sinks_drained = False
         self._sink_users.add(self)
-        load_general_plugins()
+        plugins.load_general_plugins()
+        if not plugins.plugins_loaded:
+            raise RuntimeError("Worker cannot start during plugin initialization")
 
         # Let the platform replace core Triton kernels (e.g. CPU fallback
         # implementations) before any worker or model code can launch them.
@@ -333,13 +364,19 @@ class WorkerWrapperBase:
                 "and pass the qualified name of the class as a string."
             )
 
+        if not isinstance(worker_class, type):
+            raise TypeError("worker_cls must resolve to a class")
         worker_extension_cls: type | None = None
         if parallel_config.worker_extension_cls:
             worker_extension_cls = resolve_obj_by_qualname(
                 parallel_config.worker_extension_cls
             )
+            if not isinstance(worker_extension_cls, type):
+                raise TypeError("worker_extension_cls must resolve to a class")
+            if worker_extension_cls is worker_class:
+                raise ValueError("Worker cannot extend itself")
             extended_calls = []
-            if not issubclass(worker_class, worker_extension_cls):
+            if worker_extension_cls not in worker_class.__mro__:
                 # check any conflicts between worker and worker_extension_cls
                 for attr in dir(worker_extension_cls):
                     if attr.startswith("__"):
@@ -400,7 +437,7 @@ class WorkerWrapperBase:
                 hook(self.worker)
 
     def __getattr__(self, attr: str):
-        return getattr(self.worker, attr)
+        return getattr(object.__getattribute__(self, "worker"), attr)
 
     def _apply_mm_cache(self, scheduler_output: SchedulerOutput) -> None:
         mm_cache = self.mm_receiver_cache

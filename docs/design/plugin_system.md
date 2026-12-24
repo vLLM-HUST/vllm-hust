@@ -52,7 +52,9 @@ partial registrations. Restart the process before retrying. A fork only replays
 callbacks that set `__vllm_reinit_after_fork__ = True`. To change the selected
 names, including switching between the default and an empty list, launch a fresh
 interpreter. This restriction also applies to forked children. Reordering the
-same names does not change the selection.
+same names does not change the selection. During initialization, nested imports
+may reenter discovery on the same thread, but cannot start a worker. Competing
+threads fail immediately so a callback can safely join them.
 
 ## Types of supported plugins
 

@@ -35,7 +35,7 @@ ENDPOINT_PLUGINS_GROUP = "vllm.endpoint_plugins"
 # make sure one process only loads plugins once
 plugins_loaded = False
 _plugin_lock = threading.RLock()
-_loading_plugins = False
+_loading_plugins_pid: int | None = None
 _plugin_load_failed = False
 _plugin_selection: frozenset[str] | None = None
 _plugins_loaded_pid: int | None = None
@@ -131,10 +131,18 @@ if hasattr(os, "register_at_fork"):
 
 def load_general_plugins() -> None:
     """Initialize once per process. Partial registrations cannot be rolled back."""
-    global plugins_loaded, _plugins_loaded_pid, _loading_plugins, _plugin_load_failed
-    global _plugin_selection
-    with _plugin_lock:
-        if _plugin_load_failed or _loading_plugins:
+    global plugins_loaded, _plugins_loaded_pid, _loading_plugins_pid
+    global _plugin_selection, _plugin_load_failed
+    # Callbacks can join a thread that itself attempts discovery.
+    lock = _plugin_lock
+    if not lock.acquire(blocking=False):
+        raise RuntimeError("General plugin initialization in progress")
+    try:
+        pid = os.getpid()
+        if _loading_plugins_pid == pid:
+            # Same-thread recursive import. Readiness remains unpublished.
+            return
+        if _plugin_load_failed or _loading_plugins_pid is not None:
             raise RuntimeError("General plugins incomplete, restart required")
         # A fork may inherit a cached envs.__getattr__. Read the live setting
         # with the same parser as the first load, before any early return.
@@ -144,11 +152,10 @@ def load_general_plugins() -> None:
             plugins_loaded = False
             _plugin_load_failed = True
             raise RuntimeError("VLLM_PLUGINS changed, restart in a fresh process")
-        pid = os.getpid()
         if plugins_loaded and _plugins_loaded_pid == pid:
             return
         inherited = plugins_loaded
-        _loading_plugins = True
+        _loading_plugins_pid = pid
         plugins_loaded = False
         try:
             if inherited:
@@ -171,7 +178,9 @@ def load_general_plugins() -> None:
             _plugin_load_failed = True
             raise
         finally:
-            _loading_plugins = False
+            _loading_plugins_pid = None
+    finally:
+        lock.release()
 
 
 def _invoke_general_plugin(name: str, func: Callable[[], Any]) -> None:
