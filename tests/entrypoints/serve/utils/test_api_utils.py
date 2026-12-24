@@ -134,6 +134,37 @@ async def test_cancellation_joins_both_tasks_before_returning(stop):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", [True, False])
+async def test_cleanup_error_logged_without_replacing_primary(shutdown, caplog_vllm):
+    listening = asyncio.Event()
+
+    async def receive():
+        listening.set()
+        if shutdown:
+            await asyncio.Future()
+        raise OSError("receive failed")
+
+    @api_utils.with_cancellation
+    async def handler(raw_request: Request):
+        try:
+            await asyncio.Future()
+        finally:
+            raise RuntimeError("private detail")
+
+    request = Request({"type": "http"}, receive)
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(handler(raw_request=request))
+        await listening.wait()
+        if shutdown:
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if shutdown else OSError):
+            await task
+
+    assert caplog_vllm.messages.count("HTTP handler cleanup failed: RuntimeError") == 1
+    assert "private detail" not in caplog_vllm.text
+
+
+@pytest.mark.asyncio
 async def test_simultaneous_disconnect_does_not_double_decrement_load():
     app = FastAPI()
     app.state.enable_server_load_tracking = True
@@ -153,7 +184,7 @@ async def test_simultaneous_disconnect_does_not_double_decrement_load():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop", ["shutdown", "disconnect", "simultaneous"])
+@pytest.mark.parametrize("stop", ["shutdown", "disconnect", "simultaneous", "handoff"])
 async def test_stream_releases_load_after_listener_handoff(stop):
     app = FastAPI()
     app.state.enable_server_load_tracking = True
@@ -173,7 +204,12 @@ async def test_stream_releases_load_after_listener_handoff(stop):
                 await streaming.wait()
                 return {"type": "http.disconnect"}
             listening.set()
-            await asyncio.Future()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                if stop == "handoff":
+                    return {"type": "http.disconnect"}
+                raise
         finally:
             readers -= 1
 

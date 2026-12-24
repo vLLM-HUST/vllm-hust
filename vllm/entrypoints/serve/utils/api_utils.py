@@ -30,6 +30,24 @@ async def listen_for_disconnect(request: Request) -> None:
             return
 
 
+async def _drain_request_tasks(tasks: tuple[asyncio.Task, ...]) -> None:
+    # Finish cleanup before handing receive to a streaming response.
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    cleanup = asyncio.gather(*tasks, return_exceptions=True)
+    try:
+        await asyncio.shield(cleanup)
+    except asyncio.CancelledError:
+        # A second cancellation must not interrupt the handler's
+        # asynchronous cleanup. Shield both AnyIO and asyncio callers.
+        with anyio.CancelScope(shield=True):
+            while not cleanup.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.shield(cleanup)
+        raise
+
+
 def with_cancellation(handler_func):
     """Decorator that allows a route handler to be cancelled by client
     disconnections.
@@ -64,30 +82,32 @@ def with_cancellation(handler_func):
 
         tasks = (handler_task, cancellation_task)
         try:
-            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            # Finish cleanup before handing receive to a streaming response.
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            cleanup = asyncio.gather(*tasks, return_exceptions=True)
             try:
-                await asyncio.shield(cleanup)
-            except asyncio.CancelledError:
-                # A second cancellation must not interrupt the handler's
-                # asynchronous cleanup. Shield both AnyIO and asyncio callers.
-                with anyio.CancelScope(shield=True):
-                    while not cleanup.done():
-                        with suppress(asyncio.CancelledError):
-                            await asyncio.shield(cleanup)
-                raise
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                await _drain_request_tasks(tasks)
 
-        if cancellation_task in done:
-            # A failed receive is not a client disconnect.
-            cancellation_task.result()
+            # A receive can finish with a disconnect while being cancelled.
+            disconnected = not cancellation_task.cancelled()
+            if disconnected:
+                cancellation_task.result()
+        except BaseException as primary:
+            # Preserve shutdown or receive errors without losing cleanup failures.
+            for name, task in (
+                ("handler", handler_task),
+                ("listener", cancellation_task),
+            ):
+                if task.done() and not task.cancelled():
+                    error = task.exception()
+                    if error is not None and error is not primary:
+                        logger.error(
+                            "HTTP %s cleanup failed: %s", name, type(error).__name__
+                        )
+            raise
+
         if handler_task in done:
             response = handler_task.result()
-            if cancellation_task in done and isinstance(response, StreamingResponse):
+            if disconnected and isinstance(response, StreamingResponse):
                 # The listener already consumed the disconnect. Do not start
                 # another listener or advance a stream for a departed client.
                 return Response(background=response.background)
