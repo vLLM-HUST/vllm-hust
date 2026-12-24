@@ -510,3 +510,121 @@ def test_add_dp_placement_groups_noop_without_growth():
     assert CoreEngineActorManager.add_dp_placement_groups(
         _elastic_ep_config(dp_size=2, world_size=1, master_ip="10.0.0.1"), 2
     ) == ([], [])
+
+
+def test_background_resources_retry_preserves_other_cleanup():
+    class Manager:
+        attempts = 0
+
+        def shutdown(self, timeout):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise TimeoutError("still running")
+
+    class Coordinator:
+        stops = 0
+
+        def shutdown(self):
+            self.stops += 1
+
+    manager = Manager()
+    coordinator = Coordinator()
+    with zmq.Context() as ctx, ctx.socket(zmq.PULL) as output:
+        resources = BackgroundResources(
+            ctx=ctx,
+            engine_manager=manager,
+            coordinator=coordinator,
+            output_socket=output,
+        )
+        with pytest.raises(TimeoutError, match="still running"):
+            resources()
+        assert resources.engine_dead and output.closed
+        assert coordinator.stops == 1
+        assert resources.engine_manager is manager
+        resources()
+        resources()
+        assert manager.attempts == 2 and coordinator.stops == 1
+
+
+@pytest.mark.parametrize("startup_failure", [True, False])
+def test_mp_client_cleanup_after_startup_or_monitor_failure(
+    monkeypatch, startup_failure
+):
+    from contextlib import contextmanager
+    from threading import Event
+
+    from vllm.v1.engine import core_client, utils
+    from vllm.v1.engine.exceptions import EngineDeadError
+
+    sockets = []
+    make_socket = core_client.make_zmq_socket
+
+    def open_socket(*args, **kwargs):
+        socket = make_socket(*args, **kwargs)
+        sockets.append(socket)
+        return socket
+
+    monkeypatch.setattr(core_client, "make_zmq_socket", open_socket)
+    stopped = Event()
+    attempts = []
+    closed = []
+
+    class Manager:
+        def monitor_engine_liveness(self):
+            raise TimeoutError("monitor failed")
+
+        def shutdown(self, timeout):
+            attempts.append(timeout)
+            if len(attempts) == 1:
+                raise TimeoutError("cleanup failed")
+
+    class Coordinator:
+        def get_stats_publish_address(self):
+            return None
+
+        def shutdown(self):
+            closed.append(True)
+            stopped.set()
+
+    @contextmanager
+    def launch(config, executor, log_stats, addresses):
+        with zmq.Context() as ctx, ctx.socket(zmq.DEALER) as peer:
+            peer.setsockopt(zmq.IDENTITY, b"\x00\x00")
+            peer.setsockopt(zmq.LINGER, 1000)
+            peer.connect(addresses.inputs[0])
+            peer.send(b"")
+            yield utils.CoreEngineLaunch(Manager(), Coordinator(), addresses, None)
+            if startup_failure:
+                raise ValueError("startup failed")
+
+    endpoints = utils.EngineZmqBindAddresses(
+        ["tcp://127.0.0.1:0"], ["tcp://127.0.0.1:0"]
+    )
+    monkeypatch.setattr(
+        core_client, "get_engine_zmq_bind_addresses", lambda _: endpoints
+    )
+    monkeypatch.setattr(core_client, "launch_core_engines", launch)
+    monkeypatch.setattr(core_client, "VLLM_ENGINE_READY_TIMEOUT_S", 5)
+    config = _make_vllm_config()
+    config.parallel_config.data_parallel_index = 0
+    config.parallel_config.data_parallel_rank_local = None
+    config.parallel_config.local_engines_only = True
+    config.model_config.multimodal_config = None
+    config.cache_config = SimpleNamespace()
+    if startup_failure:
+        with pytest.raises(ValueError, match="startup failed"):
+            core_client.MPClient(False, config, _DummyExecutor, False)
+        assert closed == [True]
+        assert len(sockets) == 2 and all(sock.closed for sock in sockets)
+    else:
+        client = core_client.MPClient(False, config, _DummyExecutor, False)
+        try:
+            assert stopped.wait(5)
+            with pytest.raises(EngineDeadError):
+                client.ensure_alive()
+            client.shutdown(timeout=1)
+            assert client.input_socket.closed and client.resources.output_socket.closed
+            assert len(attempts) == 2 and attempts[0] is not None
+            assert closed == [True]
+        finally:
+            client.ctx.destroy(linger=0)

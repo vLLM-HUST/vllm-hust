@@ -24,6 +24,18 @@ class ExtensionA:
 class ExtensionB: ...
 
 
+class ConflictingExtension:
+    def init_device(self):
+        raise AssertionError("extension must not override worker initialization")
+
+
+class RetryExtension:
+    def destroy_worker_extension(self):
+        self.events.append("attempt")
+        if self.events.count("attempt") == 1:
+            raise OSError("first release")
+
+
 class FailingExtension:
     def destroy_worker_extension(self):
         raise RuntimeError("destroy failed")
@@ -31,7 +43,6 @@ class FailingExtension:
 
 @pytest.fixture
 def make_wrapper(monkeypatch):
-    # Fresh worker class per test, since extension injection mutates its bases.
     class Worker(WorkerBase):
         def __init__(self, **_kwargs):
             self.events: list[str] = []
@@ -43,7 +54,15 @@ def make_wrapper(monkeypatch):
             self.events.append("shutdown")
 
     classes = {
-        cls.__name__: cls for cls in (Worker, ExtensionA, ExtensionB, FailingExtension)
+        cls.__name__: cls
+        for cls in (
+            Worker,
+            ExtensionA,
+            ExtensionB,
+            FailingExtension,
+            ConflictingExtension,
+            RetryExtension,
+        )
     }
     monkeypatch.setattr(worker_base, "resolve_obj_by_qualname", classes.__getitem__)
     monkeypatch.setattr(
@@ -83,3 +102,112 @@ def test_failing_destroy_hook_is_logged_not_raised(make_wrapper, caplog_vllm):
     wrapper.shutdown()
     assert wrapper.worker.events == ["device", "shutdown"]
     assert "Worker extension destroy hook failed" in caplog_vllm.text
+
+
+def test_worker_extension_is_local_to_wrapper(make_wrapper):
+    a = make_wrapper("ExtensionA")
+    plain = make_wrapper("")
+    b = make_wrapper("ExtensionB")
+    assert isinstance(a.worker, ExtensionA)
+    assert not isinstance(plain.worker, (ExtensionA, ExtensionB))
+    assert isinstance(b.worker, ExtensionB)
+    assert not isinstance(b.worker, ExtensionA)
+    assert not isinstance(a.worker, ExtensionB)
+
+
+def test_worker_extension_repeated_shutdown(make_wrapper):
+    wrapper = make_wrapper("ExtensionA")
+    wrapper.shutdown()
+    wrapper.shutdown()
+    assert wrapper.worker.events == ["device", "init-a", "destroy-a", "shutdown"]
+
+
+def test_uninitialized_worker_shutdown():
+    wrapper = WorkerWrapperBase()
+    wrapper.shutdown()
+    assert "worker" not in vars(wrapper)
+
+
+def test_worker_extension_conflict_is_explicit(make_wrapper):
+    with pytest.raises(ValueError, match="init_device"):
+        make_wrapper("ConflictingExtension")
+
+
+def test_worker_extension_retry_does_not_repeat_device_shutdown(make_wrapper):
+    wrapper = make_wrapper("RetryExtension")
+    wrapper.shutdown()
+    wrapper.shutdown()
+    wrapper.shutdown()
+    assert wrapper.worker.events == ["device", "attempt", "shutdown", "attempt"]
+
+
+def test_worker_extension_failed_construction_drains_once(monkeypatch):
+    from vllm.plugins import load_general_plugins
+    from vllm.v1.events import EventBus
+
+    calls = []
+
+    class Sink:
+        def emit(self, event):
+            pass
+
+        def close(self):
+            calls.append("closed")
+
+    def load():
+        load_general_plugins()
+        EventBus.register_sink(sink)
+
+    sink = Sink()
+    monkeypatch.setattr("vllm.plugins.load_general_plugins", load)
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            worker_cls="builtins.int", worker_extension_cls=""
+        ),
+        model_config=SimpleNamespace(supports_multimodal_inputs=False),
+        enable_trace_function_call_for_thread=lambda: None,
+    )
+    failed = WorkerWrapperBase()
+    try:
+        with pytest.raises(TypeError):
+            failed.init_worker([{"vllm_config": config}])
+        WorkerWrapperBase().shutdown()
+        assert calls == []
+        failed.shutdown()
+        assert calls == ["closed"]
+        EventBus.register_sink(other := Sink())
+        try:
+            failed.shutdown()
+            assert calls == ["closed"]
+        finally:
+            EventBus.unregister_sink(other)
+    finally:
+        EventBus.unregister_sink(sink)
+
+
+def test_worker_extension_shared_bus_waits_for_last_wrapper(make_wrapper):
+    from vllm.v1.events import EventBus
+
+    calls = []
+
+    class Sink:
+        def emit(self, event):
+            calls.append(event)
+
+        def close(self):
+            calls.append("close")
+
+    first = make_wrapper("ExtensionA")
+    last = make_wrapper("")
+    sink = Sink()
+    EventBus.register_sink(sink)
+    try:
+        first.shutdown()
+        first.shutdown()
+        EventBus.emit("active")
+        assert calls == ["active"]
+        last.shutdown()
+        last.shutdown()
+        assert calls == ["active", "close"]
+    finally:
+        EventBus.unregister_sink(sink)

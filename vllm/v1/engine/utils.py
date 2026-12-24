@@ -4,6 +4,7 @@
 import contextlib
 import os
 import threading
+import time
 import weakref
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
@@ -234,6 +235,20 @@ def _configure_uniproc_startup_threads(
         yield
 
 
+def _shutdown_engine_processes(
+    processes: list[BaseProcess], timeout: float | None = None
+) -> None:
+    shutdown(processes, timeout=timeout)
+    # SIGKILL delivery is asynchronous. Bound the reap across direct children
+    # separately from the graceful shutdown budget. Ignore unstarted processes.
+    deadline = time.monotonic() + 5.0
+    for proc in processes:
+        if proc.exitcode is None and proc.pid is not None:
+            proc.join(max(0.0, deadline - time.monotonic()))
+            if proc.exitcode is None:
+                raise TimeoutError(f"Engine process {proc.name} did not exit")
+
+
 class CoreEngineProcManager:
     """Utility class to handle creation, readiness, and shutdown
     of background processes used by the AsyncLLM and LLMEngine.
@@ -287,7 +302,10 @@ class CoreEngineProcManager:
                 )
             )
 
-        self._finalizer = weakref.finalize(self, shutdown, self.processes)
+        self._shutdown_lock = threading.Lock()
+        self._finalizer = weakref.finalize(
+            self, _shutdown_engine_processes, self.processes
+        )
         self.manager_stopped = threading.Event()
         self.failed_proc_name: str | None = None
         self._coord_store: object | None = None
@@ -328,15 +346,23 @@ class CoreEngineProcManager:
                         process_kind="EngineCore",
                     ):
                         proc.start()
-        finally:
-            # Kill other procs if not all are running.
-            if self.finished_procs():
+        except BaseException:
+            # A process that never started has no exit code. Do not rely on
+            # finalization: the startup traceback can keep this manager alive.
+            try:
                 self.shutdown()
+            except Exception:
+                logger.exception("Failed to roll back EngineCore startup")
+            raise
+        if self.finished_procs():
+            self.shutdown()
 
     def shutdown(self, timeout: float | None = None) -> None:
         """Shutdown engine core processes with configurable timeout."""
         self.manager_stopped.set()
-        if self._finalizer.detach() is not None:
+        with self._shutdown_lock:
+            if not self._finalizer.alive:
+                return
             process_timeout = get_engine_process_shutdown_timeout(
                 self._request_shutdown_timeout, timeout
             )
@@ -346,7 +372,8 @@ class CoreEngineProcManager:
                     "cleanup grace after immediate request abort",
                     process_timeout,
                 )
-            shutdown(self.processes, timeout=process_timeout)
+            _shutdown_engine_processes(self.processes, timeout=process_timeout)
+            self._finalizer.detach()
 
     def monitor_engine_liveness(self) -> None:
         """Monitor engine core process liveness."""

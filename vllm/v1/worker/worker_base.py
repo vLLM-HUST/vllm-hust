@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+import weakref
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
@@ -225,6 +227,10 @@ class WorkerWrapperBase:
     real initialization happens in `init_worker`.
     """
 
+    # Sinks belong to the process, including when a constructor fails after
+    # registration. Only the last participating wrapper may drain the bus.
+    _sink_users: weakref.WeakSet["WorkerWrapperBase"] = weakref.WeakSet()
+
     def __init__(
         self,
         rpc_rank: int = 0,
@@ -248,21 +254,37 @@ class WorkerWrapperBase:
         self._worker_extension_cls: type | None = None
 
     def shutdown(self) -> None:
-        # The worker busy loop has ended; drain observers before device teardown.
-        for result in EventBus.close_sinks():
-            if isinstance(result, Exception):
-                logger.warning("Event sink close failed: %r", result)
+        worker = vars(self).get("worker")
+        owner_pid = vars(self).get("_sink_owner_pid")
+        if worker is None and owner_pid is None:
+            return
+        if owner_pid is not None and not self._sinks_drained:
+            if owner_pid != os.getpid():
+                return
+            self._sink_users.discard(self)
+            if any(w._sink_owner_pid == owner_pid for w in self._sink_users):
+                self._sinks_drained = True
+        # Drain observers before device teardown. Retry only unfinished stages.
+        if not vars(self).get("_sinks_drained", False):
+            for result in EventBus.close_sinks():
+                if isinstance(result, Exception):
+                    logger.warning("Event sink close failed: %r", result)
+                else:
+                    logger.debug("Event sink close returned: %r", result)
+            self._sinks_drained = True
+        if worker is None:
+            return
+        hook = getattr(self._worker_extension_cls, "destroy_worker_extension", None)
+        if callable(hook) and not vars(self).get("_extension_closed", False):
+            try:
+                hook(worker)
+            except Exception:
+                logger.exception("Worker extension destroy hook failed.")
             else:
-                logger.debug("Event sink close returned: %r", result)
-        if self.worker is not None:
-            hook = getattr(self._worker_extension_cls, "destroy_worker_extension", None)
-            if callable(hook):
-                try:
-                    hook(self.worker)
-                except Exception:
-                    # Don't raise: callers still need to run their own teardown.
-                    logger.exception("Worker extension destroy hook failed.")
-            self.worker.shutdown()
+                self._extension_closed = True
+        if not vars(self).get("_device_closed", False):
+            worker.shutdown()
+            self._device_closed = True
 
     def update_environment_variables(
         self,
@@ -288,6 +310,9 @@ class WorkerWrapperBase:
 
         from vllm.plugins import load_general_plugins
 
+        self._sink_owner_pid = os.getpid()
+        self._sinks_drained = False
+        self._sink_users.add(self)
         load_general_plugins()
 
         # Let the platform replace core Triton kernels (e.g. CPU fallback
@@ -314,21 +339,24 @@ class WorkerWrapperBase:
                 parallel_config.worker_extension_cls
             )
             extended_calls = []
-            if worker_extension_cls not in worker_class.__bases__:
+            if not issubclass(worker_class, worker_extension_cls):
                 # check any conflicts between worker and worker_extension_cls
                 for attr in dir(worker_extension_cls):
                     if attr.startswith("__"):
                         continue
-                    assert not hasattr(worker_class, attr), (
-                        f"Worker class {worker_class} already has an attribute"
-                        f" {attr}, which conflicts with the worker"
-                        f" extension class {worker_extension_cls}."
-                    )
+                    if hasattr(worker_class, attr):
+                        raise ValueError(
+                            f"Worker class {worker_class} already has an attribute"
+                            f" {attr}, which conflicts with the worker"
+                            f" extension class {worker_extension_cls}."
+                        )
                     if callable(getattr(worker_extension_cls, attr)):
                         extended_calls.append(attr)
-                # dynamically inherit the worker extension class
-                worker_class.__bases__ = worker_class.__bases__ + (
-                    worker_extension_cls,
+                # Keep the imported class and all previously built workers intact.
+                worker_class = type(
+                    f"{worker_class.__name__}With{worker_extension_cls.__name__}",
+                    (worker_class, worker_extension_cls),
+                    {"__module__": worker_class.__module__},
                 )
                 logger.info(
                     "Injected %s into %s for extended collective_rpc calls %s",
@@ -353,6 +381,8 @@ class WorkerWrapperBase:
             # To make vLLM config available during worker initialization
             self.worker = worker_class(**kwargs)
             self._worker_extension_cls = worker_extension_cls
+            self._extension_closed = False
+            self._device_closed = False
 
     def initialize_from_config(self, kv_cache_configs: list[Any]) -> None:
         kv_cache_config = kv_cache_configs[self.global_rank]
