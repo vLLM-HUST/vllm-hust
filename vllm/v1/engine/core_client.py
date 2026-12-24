@@ -518,6 +518,7 @@ class BackgroundResources:
     engine_dead: bool = False
 
     _transport_closed: bool = False
+    _transport_close_pending: bool = False
     utility_stop: asyncio.Future[None] | None = None
 
     def __call__(self) -> None:
@@ -529,8 +530,18 @@ class BackgroundResources:
         # Wake callers on their own event loop before the manager waits for
         # processes. This signal is shared, never cancelled by individual calls.
         stop = self.utility_stop
-        if stop is not None:
-            run_in_loop(stop.get_loop(), stop.cancel)
+        if stop is not None and not stop.done():
+            loop = stop.get_loop()
+            try:
+                if loop.is_running():
+                    run_in_loop(loop, stop.cancel)
+                elif not loop.is_closed():
+                    stop.cancel()
+            except RuntimeError:
+                # The loop can close between the check and dispatch. Losing
+                # this wakeup must not prevent independent cleanup stages.
+                if not loop.is_closed():
+                    logger.exception("Unable to wake utility calls during shutdown")
         error: Exception | None = None
         if self.engine_manager is not None:
             try:
@@ -557,15 +568,16 @@ class BackgroundResources:
                     logger.exception("Transport shutdown also failed")
                 else:
                     error = exc
-            else:
-                self._transport_closed = True
         if error is not None:
             raise error
 
     def _close_transport(self) -> None:
         if isinstance(self.output_socket, zmq.asyncio.Socket):
             # Async case.
-            loop = self.output_queue_task._loop if self.output_queue_task else None
+            owner = (
+                self.output_queue_task or self.stats_update_task or self.utility_stop
+            )
+            loop = owner.get_loop() if owner is not None else None
 
             sockets = (
                 self.output_socket,
@@ -577,25 +589,34 @@ class BackgroundResources:
 
             tasks = (self.output_queue_task, self.stats_update_task)
 
-            def close_sockets_and_tasks():
-                close_sockets(sockets)
-                for task in tasks:
-                    if task is not None and not task.done():
-                        with contextlib.suppress(Exception):
-                            task.cancel()
+            def close_sockets_and_tasks() -> None:
+                try:
+                    if self._transport_closed:
+                        return
+                    close_sockets(sockets)
+                    if loop is None or not loop.is_closed():
+                        for task in tasks:
+                            if task is not None and not task.done():
+                                with contextlib.suppress(Exception):
+                                    task.cancel()
+                    self._transport_closed = True
+                finally:
+                    self._transport_close_pending = False
 
-            if loop is not None and not loop.is_closed():
-                if in_loop(loop):
-                    close_sockets_and_tasks()
-                else:
+            if loop is not None and loop.is_running() and not in_loop(loop):
+                if self._transport_close_pending:
+                    return
+                self._transport_close_pending = True
+                try:
                     loop.call_soon_threadsafe(close_sockets_and_tasks)
-            else:
-                # Loop has been closed, try to clean up directly.
-                del tasks
-                del close_sockets_and_tasks
-                close_sockets(sockets)
-                del self.output_queue_task
-                del self.stats_update_task
+                    return
+                except RuntimeError:
+                    self._transport_close_pending = False
+                    if loop.is_running():
+                        raise
+            # A stopped loop can discard its queue on close. A retry must
+            # still release sockets even if a callback was queued earlier.
+            close_sockets_and_tasks()
         else:
             # Sync case.
 
@@ -610,6 +631,7 @@ class BackgroundResources:
                     shutdown_sender.connect(self.shutdown_path)
                     # Send shutdown signal.
                     shutdown_sender.send(b"")
+            self._transport_closed = True
 
         logger.debug_once("[shutdown] MPClient: background resource cleanup complete")
 
@@ -827,6 +849,9 @@ class MPClient(EngineCoreClient):
                 return
             logger.info("[shutdown] MPClient: start timeout=%s", timeout)
             self.resources.cleanup(timeout)
+            if not self.resources._transport_closed:
+                # Keep retry ownership until the loop actually closes sockets.
+                return
             self._finalizer.detach()
             logger.info_once("[shutdown] MPClient: complete")
 

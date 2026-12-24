@@ -750,3 +750,73 @@ def test_async_utility_shutdown_ownership(monkeypatch, mode):
                 client.resources.ctx.destroy(linger=0)
 
     asyncio.run(asyncio.wait_for(run(), 10))
+
+
+@pytest.mark.parametrize(
+    "mode", ["stopped", "wake_race", "close_race", "dropped", "queued"]
+)
+def test_background_resources_loop_shutdown(monkeypatch, mode):
+    import asyncio
+    import weakref
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Lock
+
+    import zmq.asyncio
+
+    from vllm.v1.engine.core_client import MPClient
+
+    loop = asyncio.SelectorEventLoop()
+    manager, coordinator = Mock(), Mock()
+    with zmq.asyncio.Context() as ctx, ctx.socket(zmq.PULL) as output:
+        resources = BackgroundResources(
+            ctx=ctx,
+            engine_manager=manager,
+            coordinator=coordinator,
+            output_socket=output,
+            output_queue_task=loop.create_future(),
+            utility_stop=loop.create_future() if mode != "close_race" else None,
+        )
+        client = MPClient.__new__(MPClient)
+        client.resources = resources
+        client._shutdown_lock = Lock()
+        client._finalizer = weakref.finalize(client, resources)
+        try:
+            if mode in ("wake_race", "close_race"):
+                # Loop stops and closes just before thread-safe dispatch.
+                with monkeypatch.context() as patch:
+
+                    def close_before_enqueue(*args):
+                        patch.undo()
+                        loop.close()
+                        raise RuntimeError("Event loop is closed")
+
+                    patch.setattr(loop, "is_running", lambda: True)
+                    patch.setattr(loop, "call_soon_threadsafe", close_before_enqueue)
+                    client.shutdown(timeout=1)
+            elif mode in ("queued", "dropped"):
+                # Stop after this iteration, leaving cross-thread callbacks queued.
+                with ThreadPoolExecutor(max_workers=1) as pool:
+
+                    def schedule():
+                        loop.stop()
+                        pool.submit(client.shutdown, 1).result(timeout=5)
+
+                    loop.call_soon(schedule)
+                    loop.run_forever()
+                assert not output.closed and not resources._transport_closed
+                assert client._finalizer.alive
+                if mode == "queued":
+                    loop.run_until_complete(asyncio.sleep(0))
+                    assert resources._transport_closed and output.closed
+                loop.close()
+                client.shutdown(timeout=1)
+            else:
+                client.shutdown(timeout=1)
+                loop.close()
+            assert output.closed and resources._transport_closed
+            assert not client._finalizer.alive
+            manager.shutdown.assert_called_once_with(timeout=1)
+            coordinator.shutdown.assert_called_once_with()
+        finally:
+            client._finalizer.detach()
+            loop.close()
