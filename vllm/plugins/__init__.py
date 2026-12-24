@@ -3,6 +3,8 @@
 
 import logging
 import os
+import threading
+from collections import Counter
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -32,6 +34,9 @@ ENDPOINT_PLUGINS_GROUP = "vllm.endpoint_plugins"
 
 # make sure one process only loads plugins once
 plugins_loaded = False
+_plugin_lock = threading.RLock()
+_loading_plugins = False
+_plugin_load_failed = False
 _plugins_loaded_pid: int | None = None
 _plugin_values: dict[tuple[str, str], str] = {}
 _fork_reinitializers: dict[str, Callable[[], Any]] = {}
@@ -39,11 +44,38 @@ _fork_reinitializers: dict[str, Callable[[], Any]] = {}
 
 def load_plugins_by_group(group: str) -> dict[str, Callable[[], Any]]:
     """Load plugins registered under the given entry point group."""
+    return _load_plugins_by_group(group, check_selection=False)
+
+
+def _load_plugins_by_group(
+    group: str, *, check_selection: bool
+) -> dict[str, Callable[[], Any]]:
     from importlib.metadata import entry_points
 
     allowed_plugins = envs.VLLM_PLUGINS
 
     discovered_plugins = entry_points(group=group)
+    if check_selection and allowed_plugins is not None:
+        selected = set(allowed_plugins) - {""}
+        counts = Counter(plugin.name for plugin in discovered_plugins)
+        duplicates = sorted(name for name in selected if counts[name] > 1)
+        if duplicates:
+            raise ValueError(f"Duplicate general plugins: {duplicates}")
+        # The allowlist is shared. Only inspect other groups' metadata, never
+        # import their factories from the general loader.
+        missing = selected.difference(counts)
+        for other in (
+            PLATFORM_PLUGINS_GROUP,
+            IO_PROCESSOR_PLUGINS_GROUP,
+            STAT_LOGGER_PLUGINS_GROUP,
+            ENDPOINT_PLUGINS_GROUP,
+        ):
+            if not missing:
+                break
+            missing.difference_update(ep.name for ep in entry_points(group=other))
+        if missing:
+            raise ValueError(f"Unknown VLLM_PLUGINS entries: {sorted(missing)}")
+
     if len(discovered_plugins) == 0:
         logger.debug("No plugins for group %s found.", group)
         return {}
@@ -86,6 +118,8 @@ def load_plugins_by_group(group: str) -> dict[str, Callable[[], Any]]:
                     )
                 except Exception as evidence_error:
                     raise plugin_error from evidence_error
+                if check_selection and allowed_plugins is not None:
+                    raise
             else:
                 plugins[plugin.name] = func
                 _plugin_values[(group, plugin.name)] = plugin.value
@@ -98,34 +132,49 @@ def load_plugins_by_group(group: str) -> dict[str, Callable[[], Any]]:
     return plugins
 
 
-def load_general_plugins():
-    """WARNING: plugins can be loaded for multiple times in different
-    processes. They should be designed in a way that they can be loaded
-    multiple times without causing issues.
-    """
-    global plugins_loaded, _plugins_loaded_pid
-    process_id = os.getpid()
-    if plugins_loaded:
-        if _plugins_loaded_pid == process_id:
-            return
-        # A fork inherits registrations already made by other general plugins.
-        # Re-running all entry points can register those twice (for example,
-        # Ascend KV connectors). Only callbacks that explicitly opt in may
-        # reconstruct child-owned resources.
-        _plugins_loaded_pid = process_id
-        for name, func in _fork_reinitializers.items():
-            _invoke_general_plugin(name, func)
-        return
-    plugins_loaded = True
-    _plugins_loaded_pid = process_id
-    _fork_reinitializers.clear()
+def _reset_plugin_lock() -> None:
+    global _plugin_lock
+    # A thread owning the parent's lock may not exist in the child.
+    _plugin_lock = threading.RLock()
 
-    plugins = load_plugins_by_group(group=DEFAULT_PLUGINS_GROUP)
-    # general plugins, we only need to execute the loaded functions
-    for name, func in plugins.items():
-        _invoke_general_plugin(name, func)
-        if getattr(func, "__vllm_reinit_after_fork__", False) is True:
-            _fork_reinitializers[name] = func
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_plugin_lock)
+
+
+def load_general_plugins() -> None:
+    """Initialize once per process. Partial registrations cannot be rolled back."""
+    global plugins_loaded, _plugins_loaded_pid, _loading_plugins, _plugin_load_failed
+    with _plugin_lock:
+        if _plugin_load_failed or _loading_plugins:
+            raise RuntimeError("General plugins incomplete, restart required")
+        pid = os.getpid()
+        if plugins_loaded and _plugins_loaded_pid == pid:
+            return
+        inherited = plugins_loaded
+        _loading_plugins = True
+        plugins_loaded = False
+        try:
+            if inherited:
+                # All other registrations already exist in the child.
+                for name, func in _fork_reinitializers.items():
+                    _invoke_general_plugin(name, func)
+            else:
+                _fork_reinitializers.clear()
+                plugins = _load_plugins_by_group(
+                    DEFAULT_PLUGINS_GROUP, check_selection=True
+                )
+                for name, func in plugins.items():
+                    _invoke_general_plugin(name, func)
+                    if getattr(func, "__vllm_reinit_after_fork__", False) is True:
+                        _fork_reinitializers[name] = func
+            _plugins_loaded_pid = pid
+            plugins_loaded = True
+        except BaseException:
+            _plugin_load_failed = True
+            raise
+        finally:
+            _loading_plugins = False
 
 
 def _invoke_general_plugin(name: str, func: Callable[[], Any]) -> None:

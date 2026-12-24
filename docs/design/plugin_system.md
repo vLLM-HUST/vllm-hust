@@ -43,6 +43,13 @@ Every plugin has three parts:
 2. **Plugin name**: The name of the plugin. This is the value in the dictionary of the `entry_points` dictionary. In the example above, the plugin name is `register_dummy_model`. Plugins can be filtered by their names using the `VLLM_PLUGINS` environment variable. To load only a specific plugin, set `VLLM_PLUGINS` to the plugin name.
 3. **Plugin value**: The fully qualified name of the function or module to register in the plugin system. In the example above, the plugin value is `vllm_add_dummy_model:register`, which refers to a function named `register` in the `vllm_add_dummy_model` module.
 
+When loading general plugins, explicitly listed names must exist in at least
+one supported plugin group. An empty list disables plugins. Duplicate selected
+general entries and import failures of selected general entries stop startup.
+Unfiltered discovery retains best-effort imports. A failed callback can leave
+partial registrations. Restart the process before retrying. A fork only replays
+callbacks that set `__vllm_reinit_after_fork__ = True`.
+
 ## Types of supported plugins
 
 - **General plugins** (with group name `vllm.general_plugins`): The primary use case for these plugins is to register custom, out-of-the-tree models into vLLM. This is done by calling `ModelRegistry.register_model` to register the model inside the plugin function. For an example of an official model plugin, see the [bart-plugin](https://github.com/vllm-project/bart-plugin) which adds support for `BartForConditionalGeneration`.

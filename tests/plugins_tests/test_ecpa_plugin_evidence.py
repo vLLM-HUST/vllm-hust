@@ -30,6 +30,7 @@ class EntryPoint:
 
 @pytest.fixture(autouse=True)
 def reset(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(plugins, "_plugin_load_failed", False)
     plugins.plugins_loaded = False
     plugins._plugin_values.clear()
     plugins._fork_reinitializers.clear()
@@ -484,3 +485,50 @@ def test_proc_start_identity_parses_after_final_comm_parenthesis(monkeypatch):
     monkeypatch.setattr("builtins.open", mock_open(read_data=stat))
     monkeypatch.setattr(evidence.os, "getpid", lambda: 123)
     assert evidence._start_identity() == "pid:123:start_ticks:22"
+
+
+def test_general_plugin_failure_requires_restart(monkeypatch):
+    called = []
+
+    def fail():
+        raise ValueError("second")
+
+    entries = [
+        EntryPoint("one", "demo:one", lambda: lambda: called.append("one")),
+        EntryPoint("two", "demo:two", lambda: fail),
+    ]
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda group: entries)
+    with pytest.raises(ValueError, match="second"):
+        plugins.load_general_plugins()
+    with pytest.raises(RuntimeError, match="restart"):
+        plugins.load_general_plugins()
+    assert not plugins.plugins_loaded
+    assert called == ["one"]
+
+
+@pytest.mark.parametrize("reason", ["missing", "import", "duplicate"])
+def test_missing_explicit_general_plugin(monkeypatch, reason):
+    def broken():
+        raise ImportError("missing dependency")
+
+    entry = EntryPoint("target", "demo:target", broken)
+    entries = {"missing": [], "import": [entry], "duplicate": [entry, entry]}
+    monkeypatch.setenv("VLLM_PLUGINS", "target")
+    monkeypatch.setattr(
+        importlib.metadata, "entry_points", lambda group: entries[reason]
+    )
+    with pytest.raises(ImportError if reason == "import" else ValueError):
+        plugins.load_general_plugins()
+    assert not plugins.plugins_loaded
+
+
+def test_general_plugin_other_group_does_not_require_general_entry(monkeypatch):
+    entry = EntryPoint("platform", "demo:platform", lambda: pytest.fail("loaded"))
+    monkeypatch.setenv("VLLM_PLUGINS", "platform")
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        lambda group: [entry] if group == plugins.PLATFORM_PLUGINS_GROUP else [],
+    )
+    plugins.load_general_plugins()
+    assert plugins.plugins_loaded
