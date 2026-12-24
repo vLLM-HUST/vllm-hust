@@ -517,18 +517,46 @@ class BackgroundResources:
     # processing threads can access it without holding a ref to the client.
     engine_dead: bool = False
 
-    def __call__(self):
-        """Clean up background resources."""
-        logger.debug_once("[shutdown] MPClient: background resource cleanup start")
-        self.engine_dead = True
-        if self.engine_manager is not None:
-            self.engine_manager.shutdown(
-                timeout=envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS
-            )
-        if self.coordinator is not None:
-            self.coordinator.shutdown()
-            self.coordinator = None
+    _transport_closed: bool = False
 
+    def __call__(self) -> None:
+        self.cleanup(envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS)
+
+    def cleanup(self, timeout: float | None) -> None:
+        """Attempt all independent stages, retaining failed stages for retry."""
+        self.engine_dead = True
+        error: Exception | None = None
+        if self.engine_manager is not None:
+            try:
+                self.engine_manager.shutdown(timeout=timeout)
+            except Exception as exc:
+                error = exc
+            else:
+                self.engine_manager = None
+        if self.coordinator is not None:
+            try:
+                self.coordinator.shutdown()
+            except Exception as exc:
+                if error is not None:
+                    logger.exception("Coordinator shutdown also failed")
+                else:
+                    error = exc
+            else:
+                self.coordinator = None
+        if not self._transport_closed:
+            try:
+                self._close_transport()
+            except Exception as exc:
+                if error is not None:
+                    logger.exception("Transport shutdown also failed")
+                else:
+                    error = exc
+            else:
+                self._transport_closed = True
+        if error is not None:
+            raise error
+
+    def _close_transport(self) -> None:
         if isinstance(self.output_socket, zmq.asyncio.Socket):
             # Async case.
             loop = self.output_queue_task._loop if self.output_queue_task else None
@@ -628,7 +656,6 @@ class MPClient(EngineCoreClient):
         self.resources = BackgroundResources(ctx=sync_ctx)
         self._shutdown_lock = Lock()
         self._finalizer = weakref.finalize(self, self.resources)
-        success = False
         try:
             # State used for data parallel.
             self.engines_running = False
@@ -778,26 +805,22 @@ class MPClient(EngineCoreClient):
             # Start monitoring engine core processes for unexpected failures
             self.start_engine_core_monitor()
 
-            success = True
-        finally:
-            if not success:
-                self._finalizer()
+        except BaseException:
+            # Keep the startup exception primary. A failed cleanup must not
+            # consume the finalizer before it can retry the remaining stages.
+            try:
+                self.shutdown(timeout=envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS)
+            except Exception:
+                logger.exception("MPClient startup cleanup failed")
+            raise
 
     def shutdown(self, timeout: float | None = None) -> None:
         """Shutdown engine manager under timeout and clean up resources."""
         with self._shutdown_lock:
             if not self._finalizer.alive:
                 return
-            self.resources.engine_dead = True
-            timeout_str = "default" if timeout is None else f"{timeout}s"
-            logger.info("[shutdown] MPClient: start timeout=%s", timeout_str)
-            if self.resources.engine_manager is not None:
-                logger.info_once("[shutdown] MPClient: stopping engine manager")
-                self.resources.engine_manager.shutdown(timeout=timeout)
-                self.resources.engine_manager = None
-                logger.info_once("[shutdown] MPClient: engine manager stopped")
-            logger.info_once("[shutdown] MPClient: cleaning up background resources")
-            self.resources()
+            logger.info("[shutdown] MPClient: start timeout=%s", timeout)
+            self.resources.cleanup(timeout)
             self._finalizer.detach()
             logger.info_once("[shutdown] MPClient: complete")
 
@@ -834,15 +857,25 @@ class MPClient(EngineCoreClient):
         # Monitor engine core process liveness. If any die unexpectedly,
         # marks the engine as dead, and shuts down the client.
         def monitor_engine_cores():
-            engine_manager.monitor_engine_liveness()
+            failed = False
+            try:
+                engine_manager.monitor_engine_liveness()
+            except Exception:
+                failed = True
+                logger.exception("Engine core monitor failed")
             _self = self_ref()
-            if not _self or not _self._finalizer.alive or _self.resources.engine_dead:
+            if not _self or not _self._finalizer.alive:
+                return
+            if _self.resources.engine_dead and not failed:
                 return
             _self.resources.engine_dead = True
             logger.warning_once(
                 "[shutdown] MPClient: engine core exited unexpectedly; starting cleanup"
             )
-            _self.shutdown()
+            try:
+                _self.shutdown(timeout=envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS)
+            except Exception:
+                logger.exception("Engine cleanup failed, retaining finalizer for retry")
             # Note: For MPClient, we don't have a failure callback mechanism
             # like MultiprocExecutor, but we set engine_dead flag which will
             # cause subsequent operations to raise EngineDeadError
