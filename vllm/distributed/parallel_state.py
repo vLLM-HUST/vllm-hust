@@ -2602,7 +2602,11 @@ def cleanup_dist_env_and_memory(shutdown_ray: bool = False):
     gc.collect()
     from vllm.platforms import current_platform
 
-    if not current_platform.is_cpu():
+    # An empty build can have an unspecified platform and no allocator.
+    # Keep the existing teardown path for registered hardware backends.
+    if not current_platform.is_cpu() and (
+        not current_platform.is_unspecified() or torch.accelerator.is_available()
+    ):
         from vllm.triton_utils import HAS_TRITON
 
         if HAS_TRITON:
