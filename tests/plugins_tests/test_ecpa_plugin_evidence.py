@@ -512,12 +512,22 @@ def test_missing_explicit_general_plugin(monkeypatch, reason):
         raise ImportError("missing dependency")
 
     entry = EntryPoint("target", "demo:target", broken)
-    entries = {"missing": [], "import": [entry], "duplicate": [entry, entry]}
+    missing = importlib.metadata.EntryPoint(
+        name="target",
+        value="absent_general_plugin_package_for_test:register",
+        group=plugins.DEFAULT_PLUGINS_GROUP,
+    )
+    entries = {"missing": [missing], "import": [entry], "duplicate": [entry, entry]}
     monkeypatch.setenv("VLLM_PLUGINS", "target")
     monkeypatch.setattr(
         importlib.metadata, "entry_points", lambda group: entries[reason]
     )
-    with pytest.raises(ImportError if reason == "import" else ValueError):
+    expected = {
+        "missing": ModuleNotFoundError,
+        "import": ImportError,
+        "duplicate": ValueError,
+    }
+    with pytest.raises(expected[reason]):
         plugins.load_general_plugins()
     assert not plugins.plugins_loaded
 
@@ -532,3 +542,91 @@ def test_general_plugin_other_group_does_not_require_general_entry(monkeypatch):
     )
     plugins.load_general_plugins()
     assert plugins.plugins_loaded
+
+
+@pytest.mark.parametrize(
+    ("initial", "changed"),
+    [(None, ""), ("", None), ("one", ""), ("one,platform", "one")],
+)
+def test_general_plugin_selection_change_requires_restart(
+    monkeypatch, initial, changed
+):
+    called = []
+    one = EntryPoint("one", "demo:one", lambda: lambda: called.append("one"))
+    platform = EntryPoint("platform", "demo:platform", lambda: pytest.fail("loaded"))
+    groups = {
+        plugins.DEFAULT_PLUGINS_GROUP: [one],
+        plugins.PLATFORM_PLUGINS_GROUP: [platform],
+    }
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda group: groups[group])
+    monkeypatch.delenv("VLLM_PLUGINS", raising=False)
+    if initial is not None:
+        monkeypatch.setenv("VLLM_PLUGINS", initial)
+    plugins.load_general_plugins()
+    if initial == "one,platform":
+        monkeypatch.setenv("VLLM_PLUGINS", "platform,one")
+        plugins.load_general_plugins()
+    if changed is None:
+        monkeypatch.delenv("VLLM_PLUGINS")
+    else:
+        monkeypatch.setenv("VLLM_PLUGINS", changed)
+    with pytest.raises(RuntimeError, match="restart"):
+        plugins.load_general_plugins()
+    assert called == ([] if initial == "" else ["one"])
+
+
+def test_general_plugin_changed_fork_skips_reinitializer(monkeypatch):
+    called = []
+
+    def register():
+        called.append(os.getpid())
+
+    register.__vllm_reinit_after_fork__ = True  # type: ignore[attr-defined]
+    entry = EntryPoint("one", "demo:one", lambda: register)
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda group: [entry])
+    monkeypatch.setenv("VLLM_PLUGINS", "one")
+    plugins.load_general_plugins()
+    parent = os.getpid()
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            os.environ["VLLM_PLUGINS"] = ""
+            plugins.load_general_plugins()
+        except RuntimeError as error:
+            if "restart" in str(error) and called == [parent]:
+                code = 0
+        finally:
+            os._exit(code)
+    assert os.waitpid(pid, 0) == (pid, 0)
+    plugins.load_general_plugins()
+    assert called == [parent]
+
+
+@pytest.mark.parametrize(
+    "selection", ["optional_platform", "demo", "optional_platform,demo"]
+)
+def test_general_plugin_shared_filter_allows_absent_platform(monkeypatch, selection):
+    calls = []
+
+    def factory():
+        calls.append("factory")
+        return SimpleNamespace(required_tasks=None)
+
+    endpoint = EntryPoint("demo", "demo:factory", lambda: factory)
+    unrelated = EntryPoint("unrelated", "demo:other", lambda: pytest.fail("loaded"))
+    groups = {
+        plugins.DEFAULT_PLUGINS_GROUP: [unrelated],
+        plugins.ENDPOINT_PLUGINS_GROUP: [endpoint],
+    }
+    monkeypatch.setattr(
+        importlib.metadata, "entry_points", lambda group: groups.get(group, [])
+    )
+    monkeypatch.setenv("VLLM_PLUGINS", selection)
+    plugins.load_general_plugins()
+    plugins.load_general_plugins()
+    assert calls == []
+    endpoints = plugins.load_endpoint_plugins()
+    expected = ["factory"] if "demo" in selection.split(",") else []
+    assert calls == expected
+    assert len(endpoints) == len(expected)

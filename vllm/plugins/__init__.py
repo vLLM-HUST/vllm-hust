@@ -37,6 +37,7 @@ plugins_loaded = False
 _plugin_lock = threading.RLock()
 _loading_plugins = False
 _plugin_load_failed = False
+_plugin_selection: frozenset[str] | None = None
 _plugins_loaded_pid: int | None = None
 _plugin_values: dict[tuple[str, str], str] = {}
 _fork_reinitializers: dict[str, Callable[[], Any]] = {}
@@ -44,15 +45,13 @@ _fork_reinitializers: dict[str, Callable[[], Any]] = {}
 
 def load_plugins_by_group(group: str) -> dict[str, Callable[[], Any]]:
     """Load plugins registered under the given entry point group."""
-    return _load_plugins_by_group(group, check_selection=False)
+    return _load_plugins_by_group(group, envs.VLLM_PLUGINS, check_selection=False)
 
 
 def _load_plugins_by_group(
-    group: str, *, check_selection: bool
+    group: str, allowed_plugins: list[str] | None, *, check_selection: bool
 ) -> dict[str, Callable[[], Any]]:
     from importlib.metadata import entry_points
-
-    allowed_plugins = envs.VLLM_PLUGINS
 
     discovered_plugins = entry_points(group=group)
     if check_selection and allowed_plugins is not None:
@@ -61,20 +60,8 @@ def _load_plugins_by_group(
         duplicates = sorted(name for name in selected if counts[name] > 1)
         if duplicates:
             raise ValueError(f"Duplicate general plugins: {duplicates}")
-        # The allowlist is shared. Only inspect other groups' metadata, never
-        # import their factories from the general loader.
-        missing = selected.difference(counts)
-        for other in (
-            PLATFORM_PLUGINS_GROUP,
-            IO_PROCESSOR_PLUGINS_GROUP,
-            STAT_LOGGER_PLUGINS_GROUP,
-            ENDPOINT_PLUGINS_GROUP,
-        ):
-            if not missing:
-                break
-            missing.difference_update(ep.name for ep in entry_points(group=other))
-        if missing:
-            raise ValueError(f"Unknown VLLM_PLUGINS entries: {sorted(missing)}")
+        # The shared filter can include names from uninstalled optional groups.
+        # Only discovered general entries belong to this loader.
 
     if len(discovered_plugins) == 0:
         logger.debug("No plugins for group %s found.", group)
@@ -145,9 +132,18 @@ if hasattr(os, "register_at_fork"):
 def load_general_plugins() -> None:
     """Initialize once per process. Partial registrations cannot be rolled back."""
     global plugins_loaded, _plugins_loaded_pid, _loading_plugins, _plugin_load_failed
+    global _plugin_selection
     with _plugin_lock:
         if _plugin_load_failed or _loading_plugins:
             raise RuntimeError("General plugins incomplete, restart required")
+        # A fork may inherit a cached envs.__getattr__. Read the live setting
+        # with the same parser as the first load, before any early return.
+        allowed = envs.environment_variables["VLLM_PLUGINS"]()
+        selection = None if allowed is None else frozenset(allowed) - {""}
+        if plugins_loaded and selection != _plugin_selection:
+            plugins_loaded = False
+            _plugin_load_failed = True
+            raise RuntimeError("VLLM_PLUGINS changed, restart in a fresh process")
         pid = os.getpid()
         if plugins_loaded and _plugins_loaded_pid == pid:
             return
@@ -162,12 +158,13 @@ def load_general_plugins() -> None:
             else:
                 _fork_reinitializers.clear()
                 plugins = _load_plugins_by_group(
-                    DEFAULT_PLUGINS_GROUP, check_selection=True
+                    DEFAULT_PLUGINS_GROUP, allowed, check_selection=True
                 )
                 for name, func in plugins.items():
                     _invoke_general_plugin(name, func)
                     if getattr(func, "__vllm_reinit_after_fork__", False) is True:
                         _fork_reinitializers[name] = func
+            _plugin_selection = selection
             _plugins_loaded_pid = pid
             plugins_loaded = True
         except BaseException:
