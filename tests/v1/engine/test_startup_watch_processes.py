@@ -390,3 +390,30 @@ def test_engine_shutdown_retry_after_cleanup_failure(monkeypatch):
     manager.shutdown(timeout=3)
     assert calls == [1, 2]
     assert not manager._finalizer.alive
+
+
+def test_engine_partial_start_retains_rollback_error(monkeypatch):
+    proc = get_context("spawn").Process()
+
+    def start():
+        raise OSError("startup failed")
+
+    def cleanup(*args, **kwargs):
+        raise TimeoutError("rollback failed")
+
+    monkeypatch.setattr(proc, "start", start)
+    monkeypatch.setattr(
+        engine_utils,
+        "get_mp_context",
+        lambda: SimpleNamespace(Process=lambda **kwargs: proc),
+    )
+    monkeypatch.setattr(engine_utils, "shutdown", cleanup)
+    config = SimpleNamespace(
+        shutdown_timeout=0,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1, assigned_physical_gpu_ids=None, numa_bind=False
+        ),
+    )
+    with pytest.raises(OSError, match="startup failed") as failure:
+        CoreEngineProcManager(1, 0, 0, config, True, "unused", object, False)
+    assert isinstance(failure.value.__cause__, TimeoutError)
