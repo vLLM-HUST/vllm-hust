@@ -4,6 +4,7 @@ import asyncio
 
 import pytest
 from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from vllm.entrypoints.generate.base.protocol import StreamOptions
 from vllm.entrypoints.serve.utils import api_utils
@@ -17,6 +18,8 @@ from vllm.entrypoints.serve.utils.api_utils import (
 async def test_with_cancellation_disconnect_skips_response_validation():
     """A disconnect must cancel the handler without a response_model 500."""
     app = FastAPI()
+    app.state.enable_server_load_tracking = True
+    app.state.server_load_metrics = 3
     started = asyncio.Event()
     cancelled = asyncio.Event()
 
@@ -59,7 +62,157 @@ async def test_with_cancellation_disconnect_skips_response_validation():
     await asyncio.wait_for(app(scope, receive, send), timeout=5)
     assert messages[0]["status"] == 200
     assert messages[1]["body"] == b""
-    await asyncio.wait_for(cancelled.wait(), timeout=5)
+    assert cancelled.is_set()
+    assert app.state.server_load_metrics == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stop", ["disconnect", "shutdown", "receive_error", "late", "repeated"]
+)
+async def test_cancellation_joins_both_tasks_before_returning(stop):
+    app = FastAPI()
+    app.state.enable_server_load_tracking = True
+    app.state.server_load_metrics = 3
+    started = asyncio.Event()
+    listening = asyncio.Event()
+    cleaning = asyncio.Event()
+    allow_release = asyncio.Event()
+    released = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def receive():
+        listening.set()
+        try:
+            await started.wait()
+            if stop == "receive_error":
+                raise OSError("receive failed")
+            if stop == "shutdown":
+                await asyncio.Future()
+            return {"type": "http.disconnect"}
+        finally:
+            stopped.set()
+
+    @api_utils.with_cancellation
+    @api_utils.load_aware_call
+    async def handler(raw_request: Request):
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cleaning.set()
+            if stop == "repeated":
+                await allow_release.wait()
+            assert app.state.server_load_metrics == 4
+            released.set()
+            if stop == "late":
+                return JSONResponse({"late": True})
+            raise
+
+    request = Request({"type": "http", "app": app}, receive)
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(handler(raw_request=request))
+        await listening.wait()
+        if stop == "repeated":
+            await cleaning.wait()
+            task.cancel()
+            asyncio.get_running_loop().call_soon(task.cancel)
+            asyncio.get_running_loop().call_soon(allow_release.set)
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        elif stop == "shutdown":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        elif stop == "receive_error":
+            with pytest.raises(OSError, match="receive failed"):
+                await task
+        else:
+            assert (await task).body == b""
+        assert stopped.is_set() and released.is_set()
+        assert app.state.server_load_metrics == 3
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_disconnect_does_not_double_decrement_load():
+    app = FastAPI()
+    app.state.enable_server_load_tracking = True
+    app.state.server_load_metrics = 3
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    @api_utils.with_cancellation
+    @api_utils.load_aware_call
+    async def handler(raw_request: Request):
+        return "finished"
+
+    request = Request({"type": "http", "app": app}, receive)
+    assert await handler(raw_request=request) == "finished"
+    assert app.state.server_load_metrics == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["shutdown", "disconnect", "simultaneous"])
+async def test_stream_releases_load_after_listener_handoff(stop):
+    app = FastAPI()
+    app.state.enable_server_load_tracking = True
+    app.state.server_load_metrics = 3
+    streaming = asyncio.Event()
+    listening = asyncio.Event()
+    readers = 0
+
+    async def receive():
+        nonlocal readers
+        readers += 1
+        try:
+            assert readers == 1
+            if stop == "simultaneous":
+                return {"type": "http.disconnect"}
+            if stop == "disconnect" and listening.is_set():
+                await streaming.wait()
+                return {"type": "http.disconnect"}
+            listening.set()
+            await asyncio.Future()
+        finally:
+            readers -= 1
+
+    async def chunks():
+        yield b"hello"
+        streaming.set()
+        await asyncio.Future()
+
+    @app.get("/")
+    @api_utils.with_cancellation
+    @api_utils.load_aware_call
+    async def handler(raw_request: Request):
+        if stop != "simultaneous":
+            await listening.wait()
+        return StreamingResponse(chunks())
+
+    async def send(message):
+        assert app.state.server_load_metrics == 4
+
+    scope = {
+        "type": "http",
+        "path": "/",
+        "method": "GET",
+        "headers": [],
+        "query_string": b"",
+    }
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(app(scope, receive, send))
+        if stop == "shutdown":
+            await streaming.wait()
+            assert readers == 1
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            await task
+            assert streaming.is_set() == (stop == "disconnect")
+        assert readers == 0
+        assert app.state.server_load_metrics == 3
 
 
 @pytest.mark.parametrize(

@@ -3,9 +3,11 @@
 
 import asyncio
 import functools
+from contextlib import suppress
 from http import HTTPStatus
 from typing import Any
 
+import anyio
 from fastapi import Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -25,14 +27,7 @@ async def listen_for_disconnect(request: Request) -> None:
     while True:
         message = await request.receive()
         if message["type"] == "http.disconnect":
-            # If load tracking is enabled *and* the counter exists, decrement
-            # it. Combines the previous nested checks into a single condition
-            # to satisfy the linter rule.
-            if getattr(
-                request.app.state, "enable_server_load_tracking", False
-            ) and hasattr(request.app.state, "server_load_metrics"):
-                request.app.state.server_load_metrics -= 1
-            break
+            return
 
 
 def with_cancellation(handler_func):
@@ -67,15 +62,40 @@ def with_cancellation(handler_func):
         handler_task = asyncio.create_task(handler_func(*args, **kwargs))
         cancellation_task = asyncio.create_task(listen_for_disconnect(request))
 
-        done, pending = await asyncio.wait(
-            [handler_task, cancellation_task], return_when=asyncio.FIRST_COMPLETED
-        )
-        for task in pending:
-            task.cancel()
+        tasks = (handler_task, cancellation_task)
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            # Finish cleanup before handing receive to a streaming response.
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            cleanup = asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                # A second cancellation must not interrupt the handler's
+                # asynchronous cleanup. Shield both AnyIO and asyncio callers.
+                with anyio.CancelScope(shield=True):
+                    while not cleanup.done():
+                        with suppress(asyncio.CancelledError):
+                            await asyncio.shield(cleanup)
+                raise
 
+        if cancellation_task in done:
+            # A failed receive is not a client disconnect.
+            cancellation_task.result()
         if handler_task in done:
-            return handler_task.result()
-        # The client is gone; an empty response skips response_model validation.
+            response = handler_task.result()
+            if cancellation_task in done and isinstance(response, StreamingResponse):
+                # The listener already consumed the disconnect. Do not start
+                # another listener or advance a stream for a departed client.
+                return Response(background=response.background)
+            return response
+        if not handler_task.cancelled():
+            # Surface cleanup failures, but discard a late return value.
+            handler_task.result()
+        # An empty response skips response_model validation.
         return Response()
 
     return wrapper
@@ -173,12 +193,20 @@ def load_aware_call(func):
         raw_request.app.state.server_load_metrics += 1
         try:
             response = await func(*args, **kwargs)
-        except Exception:
-            raw_request.app.state.server_load_metrics -= 1
+        except BaseException:
+            decrement_server_load(raw_request)
             raise
 
         if isinstance(response, (JSONResponse, StreamingResponse)):
-            if response.background is None:
+            # FastAPI unwinds the request stack even when a send fails or
+            # an abandoned response never reaches its background tasks.
+            stack = raw_request.scope.get("fastapi_inner_astack")
+            if stack is not None:
+                stack.callback(decrement_server_load, raw_request)
+            elif (task := asyncio.current_task()) is not None and task.cancelling():
+                # A direct caller without a request stack may discard a late reply.
+                decrement_server_load(raw_request)
+            elif response.background is None:
                 response.background = BackgroundTask(decrement_server_load, raw_request)
             elif isinstance(response.background, BackgroundTasks):
                 response.background.add_task(decrement_server_load, raw_request)
@@ -194,7 +222,7 @@ def load_aware_call(func):
                 tasks.add_task(decrement_server_load, raw_request)
                 response.background = tasks
         else:
-            raw_request.app.state.server_load_metrics -= 1
+            decrement_server_load(raw_request)
 
         return response
 

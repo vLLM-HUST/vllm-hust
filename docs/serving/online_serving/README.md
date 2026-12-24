@@ -87,7 +87,7 @@ For further details on speech to text, please refer to [this page](speech_to_tex
 ### Basic APIs
 
 - `/version` - Version information
-- `/load` - Server load metrics
+- `/load` - With `--enable-server-load-tracking`, a tracked request stays counted during handler cancellation and streaming. The count reflects HTTP request lifetimes and does not confirm engine resource release.
 - `/v1/models` - List available models
 - `/health` - Health check
 
