@@ -139,3 +139,75 @@ def test_worker_extension_retry_does_not_repeat_device_shutdown(make_wrapper):
     wrapper.shutdown()
     wrapper.shutdown()
     assert wrapper.worker.events == ["device", "attempt", "shutdown", "attempt"]
+
+
+def test_worker_extension_failed_construction_drains_once(monkeypatch):
+    from vllm.plugins import load_general_plugins
+    from vllm.v1.events import EventBus
+
+    calls = []
+
+    class Sink:
+        def emit(self, event):
+            pass
+
+        def close(self):
+            calls.append("closed")
+
+    def load():
+        load_general_plugins()
+        EventBus.register_sink(sink)
+
+    sink = Sink()
+    monkeypatch.setattr("vllm.plugins.load_general_plugins", load)
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            worker_cls="builtins.int", worker_extension_cls=""
+        ),
+        model_config=SimpleNamespace(supports_multimodal_inputs=False),
+        enable_trace_function_call_for_thread=lambda: None,
+    )
+    failed = WorkerWrapperBase()
+    try:
+        with pytest.raises(TypeError):
+            failed.init_worker([{"vllm_config": config}])
+        WorkerWrapperBase().shutdown()
+        assert calls == []
+        failed.shutdown()
+        assert calls == ["closed"]
+        EventBus.register_sink(other := Sink())
+        try:
+            failed.shutdown()
+            assert calls == ["closed"]
+        finally:
+            EventBus.unregister_sink(other)
+    finally:
+        EventBus.unregister_sink(sink)
+
+
+def test_worker_extension_shared_bus_waits_for_last_wrapper(make_wrapper):
+    from vllm.v1.events import EventBus
+
+    calls = []
+
+    class Sink:
+        def emit(self, event):
+            calls.append(event)
+
+        def close(self):
+            calls.append("close")
+
+    first = make_wrapper("ExtensionA")
+    last = make_wrapper("")
+    sink = Sink()
+    EventBus.register_sink(sink)
+    try:
+        first.shutdown()
+        first.shutdown()
+        EventBus.emit("active")
+        assert calls == ["active"]
+        last.shutdown()
+        last.shutdown()
+        assert calls == ["active", "close"]
+    finally:
+        EventBus.unregister_sink(sink)
