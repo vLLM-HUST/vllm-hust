@@ -32,7 +32,7 @@ from vllm.lora.request import LoRARequest
 from vllm.renderers import BaseRenderer
 from vllm.tasks import SupportedTask
 from vllm.tracing import instrument
-from vllm.utils.async_utils import in_loop
+from vllm.utils.async_utils import in_loop, run_in_loop
 from vllm.utils.network_utils import (
     close_sockets,
     get_open_zmq_inproc_path,
@@ -518,6 +518,7 @@ class BackgroundResources:
     engine_dead: bool = False
 
     _transport_closed: bool = False
+    utility_stop: asyncio.Future[None] | None = None
 
     def __call__(self) -> None:
         self.cleanup(envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS)
@@ -525,6 +526,11 @@ class BackgroundResources:
     def cleanup(self, timeout: float | None) -> None:
         """Attempt all independent stages, retaining failed stages for retry."""
         self.engine_dead = True
+        # Wake callers on their own event loop before the manager waits for
+        # processes. This signal is shared, never cancelled by individual calls.
+        stop = self.utility_stop
+        if stop is not None:
+            run_in_loop(stop.get_loop(), stop.cancel)
         error: Exception | None = None
         if self.engine_manager is not None:
             try:
@@ -1276,6 +1282,12 @@ class AsyncMPClient(MPClient):
                                 _self._engine_status[outputs.engine_index] = (
                                     outputs.utility_output.result.result
                                 )
+                        elif (
+                            outputs.utility_output.call_id >= 0
+                            and outputs.utility_output.call_id not in utility_results
+                        ):
+                            # The caller can leave before its reply arrives.
+                            logger.debug("Ignoring late or duplicate utility reply")
                         else:
                             _process_utility_output(
                                 outputs.utility_output, utility_results
@@ -1356,16 +1368,53 @@ class AsyncMPClient(MPClient):
     async def _call_utility_async(
         self, method: str, *args, engine: EngineIdentity
     ) -> Any:
+        self.ensure_alive()
+        self._ensure_output_queue_task()
+        reader = self.resources.output_queue_task
+        if reader is None or reader.done() or reader.cancelling():
+            raise EngineDeadError()
+        loop = asyncio.get_running_loop()
+        if reader.get_loop() is not loop:
+            raise RuntimeError("Utility call must run on the output reader loop")
+        if self.resources.utility_stop is None:
+            self.resources.utility_stop = loop.create_future()
+        stop = self.resources.utility_stop
         call_id = uuid.uuid1().int >> 64
-        future = asyncio.get_running_loop().create_future()
-        self.utility_results[call_id] = future
         message = (
             EngineCoreRequestType.UTILITY.value,
             *self.encoder.encode((self.client_index, call_id, method, args)),
         )
-        await self._send_input_message(message, engine)
-        self._ensure_output_queue_task()
-        return await future
+        self.ensure_alive()
+        if call_id in self.utility_results:
+            raise RuntimeError("Duplicate utility call ID")
+        reply = loop.create_future()
+        self.utility_results[call_id] = reply
+        sending = None
+        try:
+            sending = asyncio.ensure_future(self._send_input_message(message, engine))
+            if not sending.done():
+                await asyncio.wait(
+                    (sending, reply, reader, stop), return_when=asyncio.FIRST_COMPLETED
+                )
+            if not reply.done():
+                if reader.done() or stop.done():
+                    raise EngineDeadError()
+                sending.result()
+                await asyncio.wait(
+                    (reply, reader, stop), return_when=asyncio.FIRST_COMPLETED
+                )
+            if not reply.done():
+                raise EngineDeadError()
+            return reply.result()
+        finally:
+            if self.utility_results.get(call_id) is reply:
+                del self.utility_results[call_id]
+            for pending in (sending, reply):
+                if pending is not None:
+                    if not pending.done():
+                        pending.cancel()
+                    elif not pending.cancelled():
+                        pending.exception()  # Observe errors racing cancellation.
 
     async def get_supported_tasks_async(self) -> tuple[SupportedTask, ...]:
         return await self.call_utility_async("get_supported_tasks")
