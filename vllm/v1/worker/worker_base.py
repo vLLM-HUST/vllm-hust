@@ -4,6 +4,7 @@
 import os
 import weakref
 from collections.abc import Callable
+from threading import Lock, get_ident
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 import torch
@@ -253,18 +254,26 @@ class WorkerWrapperBase:
         self.vllm_config: VllmConfig
         self._worker_extension_cls: type | None = None
 
+        # Never wait on a callback that might be waiting for this caller.
+        self._lifecycle_lock = Lock()
+        self._closing_thread: int | None = None
+
     def shutdown(self) -> None:
-        worker = vars(self).get("worker")
         owner_pid = vars(self).get("_sink_owner_pid")
-        if worker is None and owner_pid is None:
+        # Ownership covers device and extension retries even after sink drain.
+        if owner_pid is not None and owner_pid != os.getpid():
             return
-        if vars(self).get("_closing_worker", False):
-            return
-        self._closing_worker = True
+        if not self._lifecycle_lock.acquire(blocking=False):
+            if self._closing_thread == get_ident():
+                return
+            raise RuntimeError("Worker initialization or shutdown in progress")
         try:
+            self._closing_thread = get_ident()
+            owner_pid = vars(self).get("_sink_owner_pid")
+            worker = vars(self).get("worker")
+            if worker is None and owner_pid is None:
+                return
             if owner_pid is not None and not self._sinks_drained:
-                if owner_pid != os.getpid():
-                    return
                 self._sink_users.discard(self)
                 if any(w._sink_owner_pid == owner_pid for w in self._sink_users):
                     self._sinks_drained = True
@@ -293,7 +302,8 @@ class WorkerWrapperBase:
                 del self.worker
                 self._worker_extension_cls = None
         finally:
-            self._closing_worker = False
+            self._closing_thread = None
+            self._lifecycle_lock.release()
 
     def update_environment_variables(
         self,
@@ -307,8 +317,16 @@ class WorkerWrapperBase:
         """Here we inject some common logic before initializing the worker.
         Arguments are passed to the worker class constructor.
         """
-        if "worker" in vars(self) or vars(self).get("_closing_worker", False):
-            raise RuntimeError("Worker already initialized or shutting down")
+        if not self._lifecycle_lock.acquire(blocking=False):
+            raise RuntimeError("Worker initialization or shutdown in progress")
+        try:
+            if "worker" in vars(self):
+                raise RuntimeError("Worker already initialized")
+            self._init_worker(all_kwargs)
+        finally:
+            self._lifecycle_lock.release()
+
+    def _init_worker(self, all_kwargs: list[dict[str, Any]]) -> None:
         kwargs = all_kwargs[self.rpc_rank].copy()
 
         vllm_config: VllmConfig | None = kwargs.get("vllm_config")

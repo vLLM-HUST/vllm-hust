@@ -260,3 +260,92 @@ def test_worker_extension_rejects_same_class(make_wrapper):
 
 def test_worker_missing_before_init():
     assert not hasattr(WorkerWrapperBase(), "worker")
+
+
+@pytest.mark.parametrize("starting", [True, False])
+@pytest.mark.parametrize("start_again", [True, False])
+def test_worker_lifecycle_excludes_competing_calls(
+    make_wrapper, monkeypatch, starting, start_again
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    wrapper = make_wrapper("")
+    kwargs = [{"vllm_config": wrapper.vllm_config}]
+    entered, release = Event(), Event()
+    calls = []
+
+    def hold_once():
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+
+    if starting:
+        wrapper.shutdown()
+
+        class BlockingWorker:
+            def __init__(self, **kwargs):
+                calls.append("start")
+                hold_once()
+
+            def shutdown(self):
+                calls.append("stop")
+
+        monkeypatch.setattr(
+            worker_base, "resolve_obj_by_qualname", lambda _: BlockingWorker
+        )
+    else:
+
+        def stop():
+            calls.append("stop")
+            hold_once()
+
+        wrapper.worker.shutdown = stop
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        active = (
+            pool.submit(wrapper.init_worker, kwargs)
+            if starting
+            else pool.submit(wrapper.shutdown)
+        )
+        try:
+            assert entered.wait(5)
+            with pytest.raises(RuntimeError):
+                if start_again:
+                    wrapper.init_worker(kwargs)
+                else:
+                    wrapper.shutdown()
+            if starting:
+                assert wrapper in wrapper._sink_users and not wrapper._sinks_drained
+        finally:
+            release.set()
+            active.result(timeout=5)
+            wrapper.shutdown()
+    assert calls == (["start", "stop"] if starting else ["stop"])
+
+
+@pytest.mark.parametrize("extension", ["RetryExtension", ""])
+def test_worker_lifecycle_retry_only_in_owner(make_wrapper, monkeypatch, extension):
+    wrapper = make_wrapper(extension)
+    worker = wrapper.worker
+    if extension:
+        wrapper.shutdown()
+    else:
+
+        def fail_once():
+            worker.events.append("stop")
+            if worker.events.count("stop") == 1:
+                raise OSError("device failed")
+
+        worker.shutdown = fail_once
+        with pytest.raises(OSError, match="device failed"):
+            wrapper.shutdown()
+    assert wrapper._sinks_drained
+    first = worker.events.copy()
+    with monkeypatch.context() as child:
+        child.setattr(worker_base, "os", SimpleNamespace(getpid=lambda: -1))
+        wrapper.shutdown()
+        assert worker.events == first and wrapper.worker is worker
+    wrapper.shutdown()
+    assert worker.events == first + ["attempt" if extension else "stop"]
+    assert not hasattr(wrapper, "worker")
