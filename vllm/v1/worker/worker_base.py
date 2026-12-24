@@ -253,6 +253,7 @@ class WorkerWrapperBase:
         self.worker: WorkerBase
         self.vllm_config: VllmConfig
         self._worker_extension_cls: type | None = None
+        self._sinks_drained: bool
 
         # Never wait on a callback that might be waiting for this caller.
         self._lifecycle_lock = Lock()
@@ -340,7 +341,7 @@ class WorkerWrapperBase:
         from vllm import plugins
 
         self._sink_owner_pid = os.getpid()
-        self._sinks_drained: bool = False
+        self._sinks_drained = False
         self._sink_users.add(self)
         plugins.load_general_plugins()
         if not plugins.plugins_loaded:
