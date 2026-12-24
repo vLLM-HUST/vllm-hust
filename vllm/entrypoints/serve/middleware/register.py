@@ -5,7 +5,9 @@ import inspect
 from argparse import Namespace
 
 from fastapi import FastAPI
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.cors import CORSMiddleware
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from vllm import envs
 from vllm.logger import init_logger
@@ -73,3 +75,38 @@ def init_entrypoints_middleware(
             raise ValueError(
                 f"Invalid middleware {middleware}. Must be a function or a class."
             )
+
+    if any(layer.cls is BaseHTTPMiddleware for layer in app.user_middleware):
+        app.add_middleware(_StreamEndMiddleware)
+
+
+class _StreamEndMiddleware:
+    """BaseHTTPMiddleware adds an empty end frame even to interrupted streams."""
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        disconnected = False
+        streaming = False
+
+        async def observe() -> Message:
+            nonlocal disconnected
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                disconnected = True
+            return message
+
+        async def forward(message: Message) -> None:
+            nonlocal streaming
+            if message["type"] == "http.response.body":
+                if message.get("more_body"):
+                    streaming = True
+                elif disconnected and streaming and not message.get("body"):
+                    return
+            await send(message)
+
+        await self.app(scope, observe, forward)
