@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Experimental single-node, eager, stateless Ascend pooling TP2 repair."""
 
 import contextlib

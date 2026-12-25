@@ -444,7 +444,7 @@ class MultiprocExecutor(Executor):
         def get_response():
             if self.is_failed:
                 raise RuntimeError("Executor failed.")
-            failed = [] if rejoin else None
+            failed: list[int] | None = [] if rejoin else None
             responses = []
             errors = []
             for rank, mq in enumerate(response_mqs):
@@ -640,7 +640,7 @@ class WorkerProc:
     """Wrapper that runs one Worker in a separate process."""
 
     READY_STR = "READY"
-    rpc_broadcast_mq: MessageQueue | None
+    rpc_broadcast_mq: MessageQueue | _rejoin.InputQueue | None
     worker_response_mq: MessageQueue | None
 
     def _init_message_queues(

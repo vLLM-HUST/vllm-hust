@@ -1,14 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Hardware test. Run explicitly on two reserved Ascend devices with a
 local BERT embedding checkpoint. No serving traffic may share the test.
 """
 
 import os
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 
 class FinishThenFail:
     """Cause one recoverable non-driver error after all model collectives."""
+
+    rank: int
+    execute_model: Callable[..., Any]
 
     def init_worker_extension(self):
         base = Path(os.environ["TP2_TEST_DIR"])
@@ -34,6 +40,7 @@ class FinishThenFail:
 def test_ascend_pooling_peer_rejoins(tmp_path):
     import openai
     import pytest
+
     from tests.utils import RemoteOpenAIServer
 
     model = os.environ["TP2_TEST_MODEL"]
