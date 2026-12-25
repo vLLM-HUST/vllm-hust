@@ -90,6 +90,7 @@ from vllm.v1.engine.utils import (
 )
 from vllm.v1.events import EventBus
 from vllm.v1.executor import Executor
+from vllm.v1.executor import tp_rejoin as _rejoin
 from vllm.v1.fault_tolerance.engine_core_sentinel import (
     FT_UTILITY_METHOD,
     EngineCoreSentinel,
@@ -1720,7 +1721,11 @@ class EngineCoreProc(EngineCore):
         get_watch_dog().feed()
 
         # Step the engine core.
-        outputs, model_executed = self.step_fn()
+        try:
+            outputs, model_executed = self.step_fn()
+        except _rejoin.RankFailure:
+            _rejoin.repair(self, "rpc")
+            return False
         # Put EngineCoreOutputs into the output queue.
         for output in outputs.items() if outputs else ():
             self.output_queue.put_nowait(output)
@@ -1816,7 +1821,10 @@ class EngineCoreProc(EngineCore):
             )
             self._invoke_utility_method(method_name, get_result, output, enqueue_output)
         elif request_type == EngineCoreRequestType.EXECUTOR_FAILED:
-            raise RuntimeError("Executor failed.")
+            if getattr(getattr(self.model_executor, "rejoin", None), "lost", False):
+                _rejoin.repair(self, "idle")
+            else:
+                raise RuntimeError("Executor failed.")
         else:
             logger.error(
                 "Unrecognized input request type encountered: %s", request_type
