@@ -1024,6 +1024,7 @@ class WorkerProc:
                 logger.exception("Error getting async model runner output")
                 output = e
 
+        result: tuple[WorkerProc.ResponseStatus, Any]
         if isinstance(output, Exception):
             result = (WorkerProc.ResponseStatus.FAILURE, str(output))
         else:
