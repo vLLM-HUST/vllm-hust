@@ -181,3 +181,70 @@ def test_rpc_ring_name_lifetime(fixed):
     finally:
         reader.shutdown()
         writer.shutdown()
+
+
+def test_rejoin_off_by_default(monkeypatch):
+    from vllm.v1.executor import tp_rejoin
+
+    monkeypatch.delenv("HUST_EXPERIMENTAL_TP2_REJOIN", raising=False)
+    assert not tp_rejoin.enabled()
+    monkeypatch.setenv("HUST_EXPERIMENTAL_TP2_REJOIN", "1")
+    assert tp_rejoin.enabled()
+
+
+@pytest.mark.parametrize(
+    "method,failed,prior,eligible",
+    [
+        ("execute_model", [1], 0, True),
+        ("execute_model", [1], 1, True),
+        ("execute_model", [1], 2, False),
+        ("execute_model", [0], 0, False),
+        ("execute_model", [0, 1], 0, False),
+        ("execute_model", [], 0, False),
+        ("compile_or_warm_up_model", [1], 0, False),
+    ],
+)
+def test_rejoin_requires_single_peer_at_completed_rpc(method, failed, prior, eligible):
+    from vllm.v1.executor import tp_rejoin
+
+    state = tp_rejoin.State(multiprocessing.get_context("spawn").Lock())
+    state.generation = prior
+    state.before("initialize_from_config", ([None, None],))
+    state.after("initialize_from_config", [], [])
+    state.before(method, ())
+    if eligible:
+        with pytest.raises(tp_rejoin.RankFailure, match="rank 1"):
+            state.after(method, failed, ["rank 1: failure"])
+    else:
+        state.after(method, failed, [])
+    assert state.repairing == eligible
+    assert not state.busy
+
+
+def test_rejoin_rejects_overlap_and_late_dispatch():
+    from vllm.v1.executor.tp_rejoin import State
+
+    state = State(multiprocessing.get_context("spawn").Lock())
+    state.before("initialize_from_config", ([None, None],))
+    with pytest.raises(RuntimeError, match="pipelined"):
+        state.before("execute_model", ())
+    state.after("initialize_from_config", [], [])
+    state.lost = True
+    with pytest.raises(RuntimeError, match="peer lost"):
+        state.before("execute_model", ())
+
+
+def test_rejoin_shutdown_tracks_the_new_input_queue():
+    from vllm.v1.executor.tp_rejoin import InputQueue
+
+    first, second, late = [MessageQueue(1, 1, max_chunk_bytes=4096) for _ in range(3)]
+    queue = InputQueue(first)
+    # The platform may retain a bound shutdown method from before replacement.
+    notify_death = queue.shutdown
+    queue.replace(second)
+    assert first.shutting_down and not second.shutting_down
+    notify_death()
+    assert second.shutting_down
+    with pytest.raises(RuntimeError, match="shutting down"):
+        queue.replace(late)
+    assert late.shutting_down

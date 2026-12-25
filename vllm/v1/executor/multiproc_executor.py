@@ -68,6 +68,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+from vllm.v1.executor import tp_rejoin as _rejoin
 from vllm.v1.executor.abstract import Executor, FailureCallback
 from vllm.v1.executor.vllm_net_devices import set_worker_net_device
 from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOutput
@@ -173,6 +174,8 @@ class MultiprocExecutor(Executor):
         # Create workers
         context = get_mp_context()
         shared_worker_lock = context.Lock()
+        if _rejoin.enabled():
+            _rejoin.prepare(self, shared_worker_lock)
         unready_workers: list[UnreadyWorkerProcHandle] = []
         success = False
         try:
@@ -311,6 +314,8 @@ class MultiprocExecutor(Executor):
             if not _self or getattr(_self, "shutting_down", False):
                 logger.debug("MultiprocWorkerMonitor: shutdown already initiated")
                 return
+            if hasattr(_self, "rejoin") and _self.rejoin.death(_self, workers, died):
+                return
             _self.is_failed = True
             proc = next(h.proc for h in workers if h.proc.sentinel == died[0])
             logger.error(
@@ -427,6 +432,9 @@ class MultiprocExecutor(Executor):
             send_method = cloudpickle.dumps(method, protocol=pickle.HIGHEST_PROTOCOL)
         if output_rank is not None and not 0 <= output_rank < len(self.response_mqs):
             raise ValueError(f"Invalid reply rank: {output_rank}")
+        rejoin = getattr(self, "rejoin", None)
+        if rejoin:
+            rejoin.before(method, args)
         self.rpc_broadcast_mq.enqueue((send_method, args, kwargs, output_rank))
 
         # A unique reply rank selects the payload, never the success quorum.
@@ -436,6 +444,7 @@ class MultiprocExecutor(Executor):
         def get_response():
             if self.is_failed:
                 raise RuntimeError("Executor failed.")
+            failed: list[int] | None = [] if rejoin else None
             responses = []
             errors = []
             for rank, mq in enumerate(response_mqs):
@@ -454,8 +463,12 @@ class MultiprocExecutor(Executor):
                     self.is_failed = True
                     raise
                 if status != WorkerProc.ResponseStatus.SUCCESS:
+                    if failed is not None:
+                        failed.append(rank)
                     errors.append(f"rank {rank}: {result}")
                 responses.append(result)
+            if rejoin and failed is not None:
+                rejoin.after(method, failed, errors)
             if errors:
                 raise RuntimeError("Worker RPC failed: " + "; ".join(errors))
             return responses[output_rank] if output_rank is not None else responses
@@ -627,7 +640,7 @@ class WorkerProc:
     """Wrapper that runs one Worker in a separate process."""
 
     READY_STR = "READY"
-    rpc_broadcast_mq: MessageQueue | None
+    rpc_broadcast_mq: MessageQueue | _rejoin.InputQueue | None
     worker_response_mq: MessageQueue | None
 
     def _init_message_queues(
@@ -722,6 +735,8 @@ class WorkerProc:
         # Initialize message queues after init_device() since multi-node setups
         # (nnodes_within_dp > 1) require distributed groups to be initialized
         self._init_message_queues(input_shm_handle, vllm_config)
+        if _rejoin.enabled():
+            self.rpc_broadcast_mq = _rejoin.InputQueue(self.rpc_broadcast_mq)
 
         # Enable environment variable cache (e.g. assume no more
         # environment variable overrides after this point)
@@ -1093,6 +1108,9 @@ class WorkerProc:
     ) -> None:
         """Execute one RPC in a separate frame from the dequeue loop."""
         method, args, kwargs, output_rank = rpc_request
+        if method is _rejoin.Control.REBIND and _rejoin.enabled():
+            _rejoin.rebind(self, *args)
+            return
         try:
             if isinstance(method, str):
                 func = getattr(self.worker, method)
