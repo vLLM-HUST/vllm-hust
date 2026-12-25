@@ -65,6 +65,7 @@ class NoSignalServer(uvicorn.Server):
         peer_loads: tuple[MutableSequence[int], int] | None = None,
     ):
         super().__init__(config)
+        self.engine_failed = False
         self.peer_loads = peer_loads
         self._accept_tasks: set[asyncio.Task] = set()
         self._connecting = 0
@@ -317,6 +318,12 @@ async def serve_http(
 
     try:
         await server_task
+        if server.engine_failed and not shutdown_event.is_set():
+            # Uvicorn returns normally after should_exit. Surface the fatal
+            # cause only after the HTTP error response has been drained.
+            from vllm.v1.engine.exceptions import EngineDeadError
+
+            raise EngineDeadError()
         if deadline is not None:
             remaining = max(0.0, deadline - loop.time())
             logger.info(
@@ -369,6 +376,8 @@ def terminate_if_errored(server: uvicorn.Server, engine: EngineClient):
         envs.VLLM_KEEP_ALIVE_ON_ENGINE_DEATH or engine.should_keep_api_server_alive
     )
     if not keep_alive and engine_errored:
+        if isinstance(server, NoSignalServer):
+            server.engine_failed = True
         server.should_exit = True
 
 

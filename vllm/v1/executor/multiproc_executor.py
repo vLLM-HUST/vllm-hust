@@ -245,7 +245,7 @@ class MultiprocExecutor(Executor):
 
             # Wait for all input mqs to be ready.
             if self.rpc_broadcast_mq is not None:
-                self.rpc_broadcast_mq.wait_until_ready()
+                self.rpc_broadcast_mq.wait_until_ready(unlink_after_attach=True)
             # Wait for all remote response mqs to be ready.
             for response_mq in self.response_mqs:
                 response_mq.wait_until_ready()
@@ -517,6 +517,13 @@ class MultiprocExecutor(Executor):
             )
             for p in remaining:
                 p.kill()
+            # SIGKILL delivery is asynchronous. Reap the direct children before
+            # dropping their queues, sharing a single deadline across ranks.
+            deadline = time.monotonic() + 5.0
+            for p in remaining:
+                p.join(max(0.0, deadline - time.monotonic()))
+                if p.exitcode is None:
+                    logger.error("Worker %s did not exit after SIGKILL", p.pid)
 
     def shutdown(self):
         """Properly shut down the executor and its workers."""
@@ -885,6 +892,15 @@ class WorkerProc:
         if logging_config := getattr(kwargs["vllm_config"], "logging_config", None):
             configure_logging(logging_config)
 
+        if multiprocessing.get_start_method() == "spawn":
+            from tqdm import tqdm
+
+            # Even a disabled weight-loading bar creates a named semaphore.
+            # A spawned worker cannot share that default lock with its peers,
+            # and SIGKILL skips its finalizer. Preserve explicitly supplied locks.
+            if not hasattr(tqdm, "_lock"):
+                tqdm.set_lock(threading.RLock())
+
         # Signal handler used for graceful termination.
         # SystemExit exception is only raised once to allow this and worker
         # processes to terminate without error
@@ -960,7 +976,7 @@ class WorkerProc:
             # Must be kept consistent with the Executor
             if worker.rpc_broadcast_mq is not None:
                 worker.rpc_broadcast_mq.wait_until_ready()
-            worker.worker_response_mq.wait_until_ready()
+            worker.worker_response_mq.wait_until_ready(unlink_after_attach=True)
             ready_writer.close()
             ready_writer = None
 

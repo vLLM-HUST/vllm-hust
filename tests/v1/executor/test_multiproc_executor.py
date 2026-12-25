@@ -1,14 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import multiprocessing
+import os
+import signal
 import weakref
 from collections import deque
+from multiprocessing.shared_memory import SharedMemory
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor, WorkerProc
 from vllm.v1.outputs import DraftTokenIds
 
@@ -126,3 +131,53 @@ def test_execute_worker_rpc_feeds_watchdog():
         worker_proc._execute_worker_rpc(("ok", (), {}, None))
 
     assert calls == ["feed", "rpc", "feed"]
+
+
+def _ignore_termination(ready):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    ready.set()
+    signal.pause()
+
+
+def test_killed_worker_is_reaped_before_executor_returns(monkeypatch):
+    # poll()/exitcode can themselves reap a zombie. Ask the OS directly.
+    ctx = multiprocessing.get_context("spawn")
+    ready = ctx.Event()
+    worker = ctx.Process(target=_ignore_termination, args=(ready,))
+    monkeypatch.setenv("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "0")
+    worker.start()
+    try:
+        assert ready.wait(120)
+        pid = worker.pid
+        assert pid is not None
+        MultiprocExecutor._ensure_worker_termination([worker])
+        with pytest.raises(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+        assert worker.exitcode == -signal.SIGKILL
+    finally:
+        if worker.is_alive():
+            worker.kill()
+        worker.join(timeout=5)
+        worker.close()
+
+
+@pytest.mark.parametrize("fixed", [True, False])
+def test_rpc_ring_name_lifetime(fixed):
+    writer = MessageQueue(1, 1, max_chunk_bytes=1024, max_chunks=2)
+    handle = writer.export_handle()
+    reader = MessageQueue.create_from_handle(handle, 0)
+    try:
+        writer.wait_until_ready(unlink_after_attach=fixed)
+        reader.wait_until_ready()
+        assert handle.buffer_handle is not None
+        name = handle.buffer_handle[-1]
+        if fixed:
+            with pytest.raises(FileNotFoundError):
+                SharedMemory(name=name).close()
+        else:
+            SharedMemory(name=name).close()
+        writer.enqueue("still mapped")
+        assert reader.dequeue(timeout=5) == "still mapped"
+    finally:
+        reader.shutdown()
+        writer.shutdown()

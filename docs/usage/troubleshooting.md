@@ -5,6 +5,60 @@ This document outlines some troubleshooting strategies you can consider. If you 
 !!! note
     Once you've debugged a problem, remember to turn off any debugging environment variables defined, or simply start a new shell to avoid being affected by lingering debugging settings. Otherwise, the system might be slow with debugging functionalities left activated.
 
+## Restarting a failed engine
+
+A fatal engine error that shuts down the HTTP server now exits with a
+failure status after sending the HTTP error response. An explicit stop
+still uses the normal shutdown path. The keep-alive setting for a dead
+engine continues to prevent automatic shutdown.
+
+For a single-node deployment, run the entire launch command under one
+supervisor. For example, a systemd service can use these settings:
+
+```ini
+[Unit]
+StartLimitIntervalSec=1800
+StartLimitBurst=3
+
+[Service]
+Restart=on-failure
+RestartSec=10
+KillMode=mixed
+TimeoutStopSec=120
+```
+
+Adjust the stop budget to exceed the configured shutdown deadlines.
+Restart the complete tensor-parallel group and wait for a successful
+`/health` check before routing new requests. In-flight requests can
+fail and process-local caches are lost. The engine does not replay requests.
+Use a reaping init in containers so orphaned children can be collected
+even if the supervisor itself is killed.
+
+If the Linux container uses a non-reaping PID 1 and you already use
+Supervisor, the [foreground launcher](../../examples/deployment/worker_recovery/supervise.py)
+makes Supervisor a child subreaper. It can then collect a Python resource
+tracker or other child that outlives the server. Use a dedicated Supervisor
+instance with trusted configuration. For example, add this program to a
+configuration with a writable log and PID directory:
+
+```ini
+[program:inference]
+command=/path/to/start-inference
+autorestart=unexpected
+exitcodes=0
+startsecs=3
+startretries=0
+stopsignal=TERM
+stopwaitsecs=120
+```
+
+Have the command run the server in the foreground and propagate its exit
+code. Run `python examples/deployment/worker_recovery/supervise.py /path/to/supervisord /path/to/config.ini`
+and send planned stop signals to Supervisor. Only use one restart authority.
+Supervisor's startup retry setting does not limit repeated failures after
+the program reaches RUNNING. Use a restart budget at the deployment layer
+when repeated failures are possible.
+
 ## Hangs downloading a model
 
 If the model isn't already downloaded to disk, vLLM will download it from the internet which can take time and depend on your internet connection.
