@@ -378,11 +378,16 @@ class ShmRingBuffer:
             self.handle(),
         )
 
+    def unlink(self) -> None:
+        """Release the POSIX name while existing mappings remain usable."""
+        if self.is_creator:
+            self.shared_memory.unlink()
+            self.is_creator = False
+
     def __del__(self):
         if hasattr(self, "shared_memory"):
             self.shared_memory.close()
-            if self.is_creator:
-                self.shared_memory.unlink()
+            self.unlink()
 
     @contextmanager
     def get_data(self, current_idx: int):
@@ -673,7 +678,7 @@ class MessageQueue:
         self._close_zmq_on_collect(context)
         return self
 
-    def wait_until_ready(self):
+    def wait_until_ready(self, *, unlink_after_attach: bool = False):
         """This is a collective operation. All processes (including the
         readers and the writer) should call this function.
         """
@@ -688,6 +693,12 @@ class MessageQueue:
                 # send a message to all local readers
                 # to make sure the publish channel is working
                 self.local_socket.send(b"READY")
+
+            # Only fixed-membership RPC queues opt in. Each local subscriber
+            # has mapped the ring before connecting its socket. No worker
+            # destructor is needed to remove its name after a fatal exit.
+            if unlink_after_attach and os.name == "posix" and self.buffer is not None:
+                self.buffer.unlink()
 
             # remote readers
             for i in range(self.n_remote_reader):

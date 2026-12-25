@@ -245,7 +245,7 @@ class MultiprocExecutor(Executor):
 
             # Wait for all input mqs to be ready.
             if self.rpc_broadcast_mq is not None:
-                self.rpc_broadcast_mq.wait_until_ready()
+                self.rpc_broadcast_mq.wait_until_ready(unlink_after_attach=True)
             # Wait for all remote response mqs to be ready.
             for response_mq in self.response_mqs:
                 response_mq.wait_until_ready()
@@ -517,6 +517,13 @@ class MultiprocExecutor(Executor):
             )
             for p in remaining:
                 p.kill()
+            # SIGKILL delivery is asynchronous. Reap the direct children before
+            # dropping their queues, sharing a single deadline across ranks.
+            deadline = time.monotonic() + 5.0
+            for p in remaining:
+                p.join(max(0.0, deadline - time.monotonic()))
+                if p.exitcode is None:
+                    logger.error("Worker %s did not exit after SIGKILL", p.pid)
 
     def shutdown(self):
         """Properly shut down the executor and its workers."""
@@ -960,7 +967,7 @@ class WorkerProc:
             # Must be kept consistent with the Executor
             if worker.rpc_broadcast_mq is not None:
                 worker.rpc_broadcast_mq.wait_until_ready()
-            worker.worker_response_mq.wait_until_ready()
+            worker.worker_response_mq.wait_until_ready(unlink_after_attach=True)
             ready_writer.close()
             ready_writer = None
 

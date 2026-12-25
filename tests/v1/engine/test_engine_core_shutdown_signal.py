@@ -124,6 +124,7 @@ def _run_engine_core(
     *,
     signal_during_construction=False,
     signal_while_idle=False,
+    signal_during_shutdown=False,
 ):
     _FakeSignalCallback.instances.clear()
     fake_signal = _FakeSignal()
@@ -154,7 +155,10 @@ def _run_engine_core(
                 trace["wakeup"] = None
 
         def shutdown(self):
-            pass
+            if signal_during_shutdown:
+                fake_signal.fire()
+                trace["shutdown_state"] = self.shutdown_state
+                trace["pending_wakeups"] = self.input_queue.qsize()
 
         def _send_engine_dead(self):
             pass
@@ -175,6 +179,7 @@ def _run_engine_core(
     monkeypatch.setattr(core_module, "decorate_logs", lambda *a, **k: None)
 
     EngineCoreProc.run_engine_core(vllm_config=_StubVllmConfig())
+    trace["restored"] = fake_signal.handlers[CONSTRUCTION_SIGNAL]
     return trace
 
 
@@ -226,3 +231,10 @@ def test_no_signal_leaves_the_loop_running(monkeypatch):
 
     assert trace["state_at_loop_entry"] == EngineShutdownState.RUNNING
     assert trace["wakeup"] is None
+
+
+def test_frontend_signal_during_cleanup_keeps_worker_join_alive(monkeypatch):
+    trace = _run_engine_core(monkeypatch, signal_during_shutdown=True)
+    assert trace["shutdown_state"] == EngineShutdownState.RUNNING
+    assert trace["pending_wakeups"] == 0
+    assert trace["restored"] == signal_module.SIG_DFL

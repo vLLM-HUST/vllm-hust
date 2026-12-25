@@ -1502,6 +1502,7 @@ class EngineCoreProc(EngineCore):
         engine_core: EngineCoreProc | None = None
         signal_callback: SignalCallback | None = None
         clean_shutdown = False
+        tearing_down = False
         try:
             parallel_config: ParallelConfig = vllm_config.parallel_config
             data_parallel = parallel_config.data_parallel_size > 1 or dp_rank > 0
@@ -1552,6 +1553,8 @@ class EngineCoreProc(EngineCore):
 
             def signal_handler(signum, frame):
                 nonlocal shutdown_requested
+                if tearing_down:
+                    return
                 signal_name = signal.Signals(signum).name
                 logger.info(
                     "[shutdown] EngineCore: trigger received signal=%s",
@@ -1618,12 +1621,18 @@ class EngineCoreProc(EngineCore):
                 engine_core._send_engine_dead()
             raise e
         finally:
-            signal.signal(signal.SIGTERM, signal.SIG_DFL)
-            signal.signal(signal.SIGINT, signal.SIG_DFL)
-            if signal_callback is not None:
-                signal_callback.stop()
-            if engine_core is not None:
-                engine_core.shutdown()
+            # ENGINE_CORE_DEAD prompts the frontend to send SIGTERM even when
+            # we are already joining workers. Keep the handler in place until
+            # teardown releases the queues. The parent retains its kill deadline.
+            tearing_down = True
+            try:
+                if signal_callback is not None:
+                    signal_callback.stop()
+                if engine_core is not None:
+                    engine_core.shutdown()
+            finally:
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
             if clean_shutdown:
                 from vllm.platforms import current_platform
 
