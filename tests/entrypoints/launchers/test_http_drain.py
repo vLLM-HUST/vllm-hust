@@ -5,6 +5,7 @@
 import asyncio
 import signal
 import socket
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -22,7 +23,7 @@ def test_http_shutdown(monkeypatch, mode):
 
 async def _exercise(monkeypatch, mode):
     loop = asyncio.get_running_loop()
-    signals = {}
+    signals: dict[signal.Signals, Callable[[], None]] = {}
     monkeypatch.setattr(loop, "add_signal_handler", signals.__setitem__)
     app = FastAPI()
     entered = asyncio.Event()
