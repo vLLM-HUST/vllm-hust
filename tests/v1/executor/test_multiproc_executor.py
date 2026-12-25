@@ -93,7 +93,10 @@ def test_model_rpc_uses_execute_model_timeout(monkeypatch, method, result, stall
     executor.output_rank = 1
     executor.futures_queue = deque()
     executor.rpc_broadcast_mq = SimpleNamespace(enqueue=lambda payload: None)
-    executor.response_mqs = [None, SimpleNamespace(dequeue=dequeue)]
+    executor.response_mqs = [
+        SimpleNamespace(dequeue=lambda **_: (WorkerProc.ResponseStatus.SUCCESS, None)),
+        SimpleNamespace(dequeue=dequeue),
+    ]
 
     if stalled:
         with pytest.raises(TimeoutError, match=f"{method} timed out"):

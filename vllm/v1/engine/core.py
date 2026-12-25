@@ -786,10 +786,11 @@ class EngineCore:
                 self.log_error_detail(scheduler_output),
             ):
                 model_output = future.result()
-                if model_output is None:
-                    # None from sample_tokens() implies that the original
-                    # execute_model() call failed - raise that exception.
+                # A successful sample cannot certify execution on every rank.
+                # Pooling and encoder-only batches use the same future twice.
+                if exec_model_fut is not future:
                     exec_model_fut.result()
+                if model_output is None:
                     raise RuntimeError("unexpected error")
         except Exception:
             self.scheduler.on_batch_abort(completed_batch_id)

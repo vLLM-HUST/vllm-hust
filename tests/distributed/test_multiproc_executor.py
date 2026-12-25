@@ -218,6 +218,45 @@ def test_multiproc_executor_failure_callback():
         executor.shutdown()
 
 
+def _worker_result(worker, failure_rank: int, value: int):
+    if worker.rank == failure_rank:
+        raise RuntimeError("injected peer failure")
+    return value + worker.rank
+
+
+@multi_gpu_test(num_gpus=2)
+def test_unique_reply_requires_peer_success():
+    executor = MultiprocExecutor(create_vllm_config(tensor_parallel_size=2))
+    try:
+        for reply in (0, 1):
+            # Reading the later future first must drain both ranks for each RPC.
+            first = executor.collective_rpc(
+                _worker_result,
+                args=(1 - reply, 10),
+                unique_reply_rank=reply,
+                non_block=True,
+                timeout=30,
+            )
+            second = executor.collective_rpc(
+                _worker_result,
+                args=(-1, 20),
+                unique_reply_rank=reply,
+                non_block=True,
+                timeout=30,
+            )
+            assert second.result() == 20 + reply
+            with pytest.raises(RuntimeError, match=f"rank {1 - reply}: injected"):
+                first.result()
+        with pytest.raises(RuntimeError, match="rank 0: injected"):
+            executor.collective_rpc(_worker_result, args=(0, 30), timeout=30)
+        assert executor.collective_rpc(_worker_result, args=(-1, 40), timeout=30) == [
+            40,
+            41,
+        ]
+    finally:
+        executor.shutdown()
+
+
 @multi_gpu_test(num_gpus=2)
 def test_multiproc_executor_worker_monitor():
     """Test that worker monitor is set up correctly."""
