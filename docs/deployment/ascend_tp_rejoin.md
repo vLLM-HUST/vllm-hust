@@ -45,6 +45,26 @@ Keep external supervision and child reaping in place. No state migration is
 provided for generation, arbitrary cached group references, device or host
 failures. The surviving process must be able to synchronize its own device.
 
+## Optional CPU preload
+
+Set `HUST_TP2_CPU_PRELOAD=1` alongside `HUST_EXPERIMENTAL_TP2_REJOIN=1`
+to launch two additional CPU processes during startup, one per permitted
+repair. Both flags default to off. The new flag alone has no effect.
+The processes import Python dependencies in parallel with the active workers.
+They do not construct a model, join a group or run the worker loop until
+the old peer has exited. The executor verifies the child's PID, then sends
+the current configuration (including the resolved cache layout), fresh
+rendezvous and queue handle. An early fault can still wait for imports.
+Unused children receive EOF on shutdown. A dead slot falls back to a fresh
+spawn. An ambiguous handoff fails closed and needs external supervision.
+
+Budget additional CPU time at startup and host memory. In the small two-card
+test the two waiting children used about 1.4 GiB of combined proportional
+set size. Check host memory headroom, including pinned allocations, on the
+target system. This observation is workload-specific. No extra NPU is
+requested. Check device activity and verify embeddings after repair.
+Unset the preload flag and restart to restore spawn-on-failure behavior.
+
 ## Dedicated hardware regression
 
 On two reserved NPUs with an isolated test environment, set
