@@ -892,6 +892,15 @@ class WorkerProc:
         if logging_config := getattr(kwargs["vllm_config"], "logging_config", None):
             configure_logging(logging_config)
 
+        if multiprocessing.get_start_method() == "spawn":
+            from tqdm import tqdm
+
+            # Even a disabled weight-loading bar creates a named semaphore.
+            # A spawned worker cannot share that default lock with its peers,
+            # and SIGKILL skips its finalizer. Preserve explicitly supplied locks.
+            if not hasattr(tqdm, "_lock"):
+                tqdm.set_lock(threading.RLock())
+
         # Signal handler used for graceful termination.
         # SystemExit exception is only raised once to allow this and worker
         # processes to terminate without error

@@ -34,6 +34,31 @@ fail and process-local caches are lost. The engine does not replay requests.
 Use a reaping init in containers so orphaned children can be collected
 even if the supervisor itself is killed.
 
+If the Linux container uses a non-reaping PID 1 and you already use
+Supervisor, the [foreground launcher](../../examples/deployment/worker_recovery/supervise.py)
+makes Supervisor a child subreaper. It can then collect a Python resource
+tracker or other child that outlives the server. Use a dedicated Supervisor
+instance with trusted configuration. For example, add this program to a
+configuration with a writable log and PID directory:
+
+```ini
+[program:inference]
+command=/path/to/start-inference
+autorestart=unexpected
+exitcodes=0
+startsecs=3
+startretries=0
+stopsignal=TERM
+stopwaitsecs=120
+```
+
+Have the command run the server in the foreground and propagate its exit
+code. Run `python examples/deployment/worker_recovery/supervise.py /path/to/supervisord /path/to/config.ini`
+and send planned stop signals to Supervisor. Only use one restart authority.
+Supervisor's startup retry setting does not limit repeated failures after
+the program reaches RUNNING. Use a restart budget at the deployment layer
+when repeated failures are possible.
+
 ## Hangs downloading a model
 
 If the model isn't already downloaded to disk, vLLM will download it from the internet which can take time and depend on your internet connection.
