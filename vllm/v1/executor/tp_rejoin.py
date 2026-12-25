@@ -90,6 +90,7 @@ class InputQueue:
 class State:
     def __init__(self, lock):
         self.lock = lock
+        self.preloads: list = []
         self.generation = 0
         self.busy = False
         self.repairing = False
@@ -204,6 +205,94 @@ def probe(worker):
     return os.getpid(), result.item()
 
 
+def wait_for_handoff(**kwargs):
+    """Spawn/import on CPU. Never create a worker until the old peer is gone."""
+    import torch
+
+    from .multiproc_executor import WorkerProc
+
+    # Only the executor writes this private pipe. A parked process owns
+    # neither a worker object nor a model, communicator or live queue.
+    reader = kwargs["death_pipe"]
+    npu = getattr(torch, "npu", None)
+    if npu is not None and npu.is_initialized():
+        raise RuntimeError("CPU preload unexpectedly initialized NPU")
+    kwargs["ready_pipe"].send(("CPU_READY", os.getpid(), time.monotonic()))
+    try:
+        config, rendezvous, handle = reader.recv()
+    except EOFError:
+        return  # unused slot, executor shutdown or parent death
+    # Layout and cache sizing are resolved after the original ranks start.
+    kwargs["vllm_config"] = config
+    kwargs["distributed_init_method"] = rendezvous
+    kwargs["input_shm_handle"] = handle
+    WorkerProc.worker_main(**kwargs)
+
+
+def start_preloads(ex):
+    """Reserve at most one import-only child per allowed repair, using spawn."""
+    if os.environ.get("HUST_TP2_CPU_PRELOAD") != "1":
+        return
+    from .multiproc_executor import WorkerProc
+
+    state = ex.rejoin
+    for _ in range(RESTART_LIMIT):
+        slot = WorkerProc.make_worker_process(
+            vllm_config=ex.vllm_config,
+            local_rank=1,
+            rank=1,
+            distributed_init_method="",
+            input_shm_handle=None,
+            shared_worker_lock=state.lock,
+            is_driver_worker=ex._is_driver_worker(1),
+            defer_device=True,
+        )
+        state.preloads.append(slot)
+        log.info("REJOIN CPU launched pid=%d", slot.proc.pid)
+
+
+def stop_preloads(ex):
+    state = getattr(ex, "rejoin", None)
+    if state is None:
+        return
+    with state.guard:
+        pending, state.preloads = state.preloads, []
+    for slot in pending:
+        slot.death_writer.close()
+        slot.ready_pipe.close()
+    if pending:
+        ex._ensure_worker_termination([slot.proc for slot in pending])
+
+
+def take_preload(state, config, rendezvous, handle):
+    """Consume each child once. A failed handoff must not create two peers."""
+    with state.guard:
+        if not state.preloads:
+            return None
+        slot = state.preloads.pop(0)
+    if not slot.proc.is_alive():
+        slot.death_writer.close()
+        slot.ready_pipe.close()
+        slot.proc.join()
+        log.warning("REJOIN CPU slot unavailable, spawning replacement")
+        return None
+    try:
+        status, pid, parked_at = slot.ready_pipe.recv()
+        if status != "CPU_READY" or pid != slot.proc.pid:
+            raise RuntimeError("unexpected CPU preload acknowledgement")
+        idle = time.monotonic() - parked_at
+        slot.death_writer.send((config, rendezvous, handle))
+        log.info("REJOIN CPU activated pid=%d parked_s=%.3f", pid, idle)
+    except BaseException:
+        slot.death_writer.close()
+        slot.ready_pipe.close()
+        from .multiproc_executor import MultiprocExecutor
+
+        MultiprocExecutor._ensure_worker_termination([slot.proc])
+        raise
+    return slot
+
+
 def repair(core, reason):
     from vllm.outputs import RequestError
     from vllm.v1.engine import FinishReason
@@ -278,15 +367,17 @@ def repair(core, reason):
         handle = fresh.export_handle()
         previous = ex.rpc_broadcast_mq
         previous.enqueue((Control.REBIND, (handle, rendezvous), {}, None))
-        child = mp.WorkerProc.make_worker_process(
-            vllm_config=ex.vllm_config,
-            local_rank=1,
-            rank=1,
-            distributed_init_method=rendezvous,
-            input_shm_handle=handle,
-            shared_worker_lock=state.lock,
-            is_driver_worker=ex._is_driver_worker(1),
-        )
+        child = take_preload(state, ex.vllm_config, rendezvous, handle)
+        if child is None:
+            child = mp.WorkerProc.make_worker_process(
+                vllm_config=ex.vllm_config,
+                local_rank=1,
+                rank=1,
+                distributed_init_method=rendezvous,
+                input_shm_handle=handle,
+                shared_worker_lock=state.lock,
+                is_driver_worker=ex._is_driver_worker(1),
+            )
         log.info("REJOIN spawned rank1=%d", child.proc.pid)
         (new,) = mp.WorkerProc.wait_for_ready([child])
         ex.workers = [survivor, new]

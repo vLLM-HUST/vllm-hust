@@ -248,3 +248,132 @@ def test_rejoin_shutdown_tracks_the_new_input_queue():
     with pytest.raises(RuntimeError, match="shutting down"):
         queue.replace(late)
     assert late.shutting_down
+
+
+def test_cpu_preload_is_opt_in_and_bounded(monkeypatch):
+    from vllm.v1.executor import tp_rejoin as tp
+
+    ex = MagicMock()
+    ex.rejoin = tp.State(multiprocessing.get_context("spawn").Lock())
+    monkeypatch.delenv("HUST_TP2_CPU_PRELOAD", raising=False)
+    with patch.object(WorkerProc, "make_worker_process") as spawn:
+        tp.start_preloads(ex)
+        spawn.assert_not_called()
+        monkeypatch.setenv("HUST_TP2_CPU_PRELOAD", "1")
+        spawn.side_effect = [MagicMock(), MagicMock()]
+        tp.start_preloads(ex)
+        assert len(ex.rejoin.preloads) == tp.RESTART_LIMIT == 2
+        for call in spawn.call_args_list:
+            assert call.kwargs["defer_device"]
+            assert call.kwargs["input_shm_handle"] is None
+            assert call.kwargs["distributed_init_method"] == ""
+        first, spare = ex.rejoin.preloads.copy()
+        first.ready_pipe.recv.return_value = ("CPU_READY", first.proc.pid, 0.0)
+        assert tp.take_preload(ex.rejoin, "cfg", "new", "handle") is first
+        first.death_writer.send.assert_called_once_with(("cfg", "new", "handle"))
+        tp.stop_preloads(ex)
+        tp.stop_preloads(ex)
+        ex._ensure_worker_termination.assert_called_once_with([spare.proc])
+        spare.death_writer.close.assert_called_once()
+        spare.ready_pipe.close.assert_called_once()
+        first.death_writer.close.assert_not_called()
+        assert tp.take_preload(ex.rejoin, "cfg", "next", "other") is None
+
+
+def test_cpu_preload_exit_before_activation():
+    from vllm.v1.executor import tp_rejoin as tp
+
+    state = tp.State(multiprocessing.get_context("spawn").Lock())
+    dead = MagicMock()
+    dead.proc.is_alive.return_value = False
+    state.preloads.append(dead)
+    assert tp.take_preload(state, "cfg", "new", "handle") is None
+    dead.death_writer.send.assert_not_called()
+    dead.ready_pipe.close.assert_called_once()
+    dead.proc.join.assert_called_once()
+
+
+def test_cpu_preload_ambiguous_handoff_aborts():
+    from vllm.v1.executor import tp_rejoin as tp
+
+    state = tp.State(multiprocessing.get_context("spawn").Lock())
+    slot = MagicMock()
+    slot.ready_pipe.recv.return_value = ("CPU_READY", slot.proc.pid, 0.0)
+    slot.death_writer.send.side_effect = BrokenPipeError
+    state.preloads.append(slot)
+    with (
+        patch.object(MultiprocExecutor, "_ensure_worker_termination") as stop,
+        pytest.raises(BrokenPipeError),
+    ):
+        tp.take_preload(state, "cfg", "new", "handle")
+    stop.assert_called_once_with([slot.proc])
+    assert not state.preloads
+
+
+def test_cpu_preload_parent_eof_no_worker(monkeypatch):
+    import torch
+
+    from vllm.v1.executor import tp_rejoin as tp
+
+    reader = MagicMock()
+    reader.recv.side_effect = EOFError
+    monkeypatch.setattr(torch, "npu", None, raising=False)
+    with patch.object(WorkerProc, "worker_main") as main:
+        tp.wait_for_handoff(death_pipe=reader, ready_pipe=MagicMock())
+        main.assert_not_called()
+
+
+def test_cpu_preload_replaces_placeholder_before_start(monkeypatch):
+    import torch
+
+    from vllm.v1.executor import tp_rejoin as tp
+
+    reader = MagicMock()
+    ready = MagicMock()
+    reader.recv.return_value = ("final", "fresh", "new")
+    monkeypatch.setattr(torch, "npu", None, raising=False)
+    with patch.object(WorkerProc, "worker_main") as main:
+        tp.wait_for_handoff(
+            death_pipe=reader,
+            ready_pipe=ready,
+            distributed_init_method="",
+            input_shm_handle=None,
+        )
+        main.assert_called_once_with(
+            death_pipe=reader,
+            ready_pipe=ready,
+            vllm_config="final",
+            distributed_init_method="fresh",
+            input_shm_handle="new",
+        )
+
+
+def test_cpu_preload_rejects_initialized_accelerator(monkeypatch):
+    import torch
+
+    from vllm.v1.executor import tp_rejoin as tp
+
+    reader = MagicMock()
+    monkeypatch.setattr(
+        torch, "npu", SimpleNamespace(is_initialized=lambda: True), raising=False
+    )
+    with pytest.raises(RuntimeError, match="initialized NPU"):
+        tp.wait_for_handoff(death_pipe=reader)
+    reader.recv.assert_not_called()
+
+
+def test_cpu_preload_does_not_accept_another_process():
+    from vllm.v1.executor import tp_rejoin as tp
+
+    state = tp.State(multiprocessing.get_context("spawn").Lock())
+    slot = MagicMock()
+    slot.proc.pid = 12
+    slot.ready_pipe.recv.return_value = ("CPU_READY", 13, 0.0)
+    state.preloads.append(slot)
+    with (
+        patch.object(MultiprocExecutor, "_ensure_worker_termination") as stop,
+        pytest.raises(RuntimeError, match="acknowledgement"),
+    ):
+        tp.take_preload(state, "cfg", "new", "handle")
+    slot.death_writer.send.assert_not_called()
+    stop.assert_called_once_with([slot.proc])

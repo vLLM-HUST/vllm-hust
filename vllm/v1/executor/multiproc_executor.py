@@ -212,6 +212,9 @@ class MultiprocExecutor(Executor):
                     inherited_fds.append(unready_worker_handle.death_writer.fileno())
                     inherited_fds.append(unready_worker_handle.ready_pipe.fileno())
 
+            if hasattr(self, "rejoin"):
+                _rejoin.start_preloads(self)
+
             # Workers must be created before wait_for_ready to avoid
             # deadlock, since worker.init_device() does a device sync.
 
@@ -261,6 +264,7 @@ class MultiprocExecutor(Executor):
         finally:
             if not success:
                 # Clean up the worker procs if there was a failure.
+                _rejoin.stop_preloads(self)
                 # Close death_writers first to signal workers to exit
                 for uw in unready_workers:
                     if uw.death_writer is not None:
@@ -547,6 +551,7 @@ class MultiprocExecutor(Executor):
                 worker_count,
             )
             self.shutting_down = True
+            _rejoin.stop_preloads(self)
 
             # Make sure all the worker processes are terminated first.
             if workers := getattr(self, "workers", None):
@@ -752,6 +757,8 @@ class WorkerProc:
         shared_worker_lock: LockType,
         is_driver_worker: bool,
         inherited_fds: list[int] | None = None,
+        *,
+        defer_device: bool = False,
     ) -> UnreadyWorkerProcHandle:
         context = get_mp_context()
         # Ready pipe to communicate readiness from child to parent
@@ -774,9 +781,12 @@ class WorkerProc:
             # Have the worker close parent end of this worker's pipes too
             "inherited_fds": inherited_fds if inherited_fds is not None else [],
         }
+        if defer_device:
+            # The engine will send its final, resolved configuration on activation.
+            del process_kwargs["vllm_config"]
         # Run EngineCore busy loop in background process.
         proc = context.Process(
-            target=WorkerProc.worker_main,
+            target=_rejoin.wait_for_handoff if defer_device else WorkerProc.worker_main,
             kwargs=process_kwargs,
             name=f"VllmWorker-{rank}",
             daemon=True,
