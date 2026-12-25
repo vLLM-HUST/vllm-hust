@@ -10,3 +10,16 @@ vLLM uses the following environment variables to configure the system:
 ```python
 --8<-- "vllm/envs.py:env-vars-definition"
 ```
+
+## CPU process cleanup after immediate request cancellation
+
+For a multiprocess CPU server, set `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS`
+explicitly to give EngineCore time to reap workers after an immediate abort.
+For example, with `--shutdown-timeout 0` and a value of `15`, requests still
+abort on SIGTERM. The parent waits up to 15 seconds for EngineCore to release
+resources before escalating to a forced stop. This budget includes the time
+spent waiting for workers.
+
+With the variable unset, the CPU parent keeps its zero-second timeout.
+A positive request drain timeout keeps its original deadline, including when
+no time remains. This CPU setting leaves other platforms unchanged.

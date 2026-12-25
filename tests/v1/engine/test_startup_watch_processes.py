@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import inspect
 import os
 import time
 import weakref
@@ -150,22 +151,48 @@ def test_engine_core_startup_threads_are_scoped_to_launch(
 
 
 @pytest.mark.parametrize(
-    ("is_rocm", "request_timeout", "manager_timeout", "process_timeout"),
+    (
+        "platform",
+        "worker_timeout",
+        "request_timeout",
+        "manager_timeout",
+        "process_timeout",
+    ),
     [
-        (True, 0, 0, 15.0),
-        (True, 0, 7, 7),
-        (True, 0, None, None),
-        (False, 0, 0, 0),
-        (True, 7, 0, 0),
+        ("rocm", None, 0, 0, 15.0),
+        ("rocm", "8", 0, 0, 15.0),
+        ("rocm", None, 0, 7, 7),
+        ("rocm", None, 0, None, None),
+        ("other", None, 0, 0, 0),
+        ("other", "8", 0, 0, 0),
+        ("rocm", None, 7, 0, 0),
+        ("cpu", None, 0, 0, 0),
+        ("cpu", "0", 0, 0, 0),
+        ("cpu", "-1", 0, 0, 0),
+        ("cpu", "invalid", 0, 0, 0),
+        ("cpu", "15", 0, 0, 15),
+        ("cpu", "15", 7, 0, 0),
+        ("cpu", "15", 0, 2, 2),
+        ("cpu", "15", 0, None, None),
     ],
 )
 def test_engine_core_process_shutdown_timeout(
     monkeypatch: pytest.MonkeyPatch,
-    is_rocm: bool,
+    platform: str,
+    worker_timeout: str | None,
     request_timeout: float | None,
     manager_timeout: float | None,
     process_timeout: float | None,
 ):
+    # An earlier engine may have cached the environment before this test.
+    monkeypatch.setattr(
+        engine_utils.envs, "__getattr__", inspect.unwrap(engine_utils.envs.__getattr__)
+    )
+    key = "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS"
+    if worker_timeout is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, worker_timeout)
     manager = object.__new__(CoreEngineProcManager)
     manager._request_shutdown_timeout = request_timeout
     manager.manager_stopped = Event()
@@ -177,7 +204,10 @@ def test_engine_core_process_shutdown_timeout(
     monkeypatch.setattr(
         engine_utils,
         "current_platform",
-        SimpleNamespace(is_rocm=lambda: is_rocm),
+        SimpleNamespace(
+            is_rocm=lambda: platform == "rocm",
+            is_cpu=lambda: platform == "cpu",
+        ),
     )
     monkeypatch.setattr(
         engine_utils,
