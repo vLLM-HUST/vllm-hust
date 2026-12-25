@@ -377,3 +377,78 @@ def test_cpu_preload_does_not_accept_another_process():
         tp.take_preload(state, "cfg", "new", "handle")
     slot.death_writer.send.assert_not_called()
     stop.assert_called_once_with([slot.proc])
+
+
+def test_import_ahead_requires_all_three_switches(monkeypatch):
+    from vllm.v1.executor import tp_rejoin as tp
+
+    names = (
+        "HUST_EXPERIMENTAL_TP2_REJOIN",
+        "HUST_TP2_CPU_PRELOAD",
+        "HUST_TP2_IMPORT_AHEAD",
+    )
+    for mask in range(8):
+        for i, name in enumerate(names):
+            monkeypatch.setenv(name, str((mask >> i) & 1))
+        assert tp.import_ahead() is (mask == 7)
+
+
+def test_retirement_distinguishes_signal_from_parent_loss():
+    from vllm.v1.executor import tp_rejoin as tp
+
+    worker = SimpleNamespace(_retire_after_shutdown=False)
+    source = MagicMock()
+    reader = tp.RetirementPipe(source, worker)
+    source.recv.side_effect = [EOFError(), "RETIRE", tp.Control.RETIRE]
+    with pytest.raises(EOFError):
+        reader.recv()
+    assert not worker._retire_after_shutdown
+    assert reader.recv() == "RETIRE"
+    assert not worker._retire_after_shutdown
+    with pytest.raises(EOFError):
+        reader.recv()
+    assert worker._retire_after_shutdown
+
+
+def test_import_ahead_rejects_device_before_ready(monkeypatch):
+    import torch
+
+    from vllm.v1.executor import tp_rejoin as tp
+
+    npu = MagicMock()
+    npu.is_initialized.side_effect = [False, True]
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    reader = MagicMock()
+    writer = MagicMock()
+    with (
+        patch.object(tp, "import_ahead", return_value=True),
+        patch("importlib.import_module"),
+        pytest.raises(RuntimeError, match="initialized NPU"),
+    ):
+        tp.wait_for_handoff(death_pipe=reader, ready_pipe=writer)
+    reader.recv.assert_not_called()
+    writer.send.assert_not_called()
+    assert "_HUST_IMPORTING_TP2_CPU" not in os.environ
+
+
+def test_import_ahead_handoff_uses_resolved_layout(monkeypatch):
+    import torch
+
+    from vllm.v1.executor import tp_rejoin as tp
+
+    monkeypatch.setattr(torch, "npu", MagicMock(), raising=False)
+    torch.npu.is_initialized.return_value = False
+    reader = MagicMock()
+    reader.recv.return_value = ("resolved", "url", "queue")
+    with (
+        patch.object(tp, "import_ahead", return_value=True),
+        patch.object(tp, "_import_worker_modules") as imports,
+        patch("vllm.utils.gc_utils.freeze_gc_heap") as freeze,
+        patch.object(WorkerProc, "worker_main") as main,
+    ):
+        tp.wait_for_handoff(death_pipe=reader, ready_pipe=MagicMock())
+    imports.assert_called_once()
+    freeze.assert_called_once()
+    args = main.call_args.kwargs
+    assert args["vllm_config"] == "resolved" and args["input_shm_handle"] == "queue"
+    assert "_HUST_IMPORTING_TP2_CPU" not in os.environ

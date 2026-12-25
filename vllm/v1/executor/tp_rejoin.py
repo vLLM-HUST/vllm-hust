@@ -17,6 +17,7 @@ log = init_logger(__name__)
 class Control(Enum):
     # A public collective_rpc method name must never be able to rebind queues.
     REBIND = auto()
+    RETIRE = auto()
 
 
 RESTART_LIMIT = 2
@@ -29,6 +30,14 @@ class RankFailure(RuntimeError):
 
 def enabled():
     return os.environ.get("HUST_EXPERIMENTAL_TP2_REJOIN") == "1"
+
+
+def import_ahead():
+    return (
+        enabled()
+        and os.environ.get("HUST_TP2_CPU_PRELOAD") == "1"
+        and os.environ.get("HUST_TP2_IMPORT_AHEAD") == "1"
+    )
 
 
 def prepare(ex, lock):
@@ -205,6 +214,45 @@ def probe(worker):
     return os.getpid(), result.item()
 
 
+def _import_worker_modules(npu):
+    """Only import on the validated Ascend pooling path. No Worker or model."""
+    import importlib
+
+    # These backend modules are imported unconditionally by the tested
+    # Ascend worker, including custom-op registration for non-BERT layers.
+    # Keep registration, config handling and device probes in worker_main.
+    for name in (
+        "vllm_ascend.worker.worker",
+        "vllm_ascend.patch.worker",
+        "vllm_ascend.ops.bailing_moe_linear_attn",
+        "vllm_ascend.ops.mla",
+        "vllm_ascend.ops.mm_encoder_attention",
+        "vllm_ascend.ops.qwen2_decoder",
+        "vllm_ascend.ops.kimi_mla",
+        "vllm_ascend.worker.v2.model_runner",
+        "vllm.model_executor.models.bert",
+        "vllm_ascend.model_executor.warmup.kernel_warmup",
+    ):
+        importlib.import_module(name)
+        if npu is None or npu.is_initialized():
+            raise RuntimeError("CPU preload unexpectedly initialized NPU")
+
+
+class RetirementPipe:
+    """Keep the backend watchdog's EOF protocol for explicit retirement."""
+
+    def __init__(self, pipe, worker):
+        self.pipe = pipe
+        self.worker = worker
+
+    def recv(self):
+        message = self.pipe.recv()
+        if message is Control.RETIRE:
+            self.worker._retire_after_shutdown = True
+            raise EOFError
+        return message
+
+
 def wait_for_handoff(**kwargs):
     """Spawn/import on CPU. Never create a worker until the old peer is gone."""
     import torch
@@ -217,6 +265,18 @@ def wait_for_handoff(**kwargs):
     npu = getattr(torch, "npu", None)
     if npu is not None and npu.is_initialized():
         raise RuntimeError("CPU preload unexpectedly initialized NPU")
+    if import_ahead():
+        from vllm.utils.gc_utils import freeze_gc_heap
+
+        os.environ["_HUST_IMPORTING_TP2_CPU"] = "1"
+        try:
+            _import_worker_modules(npu)
+        finally:
+            os.environ.pop("_HUST_IMPORTING_TP2_CPU", None)
+        # A spawned interpreter can already have permanent objects. Freeze
+        # the CPU import graph too. The resolved config, model, device and
+        # process groups are all created AFTER this point and remain tracked.
+        freeze_gc_heap()
     kwargs["ready_pipe"].send(("CPU_READY", os.getpid(), time.monotonic()))
     try:
         config, rendezvous, handle = reader.recv()
@@ -348,6 +408,11 @@ def repair(core, reason):
     deadline.start()
     swapped = False
     try:
+        if reason == "rpc" and import_ahead():
+            # Acknowledge retirement only for a fenced, failed peer. EOF
+            # alone must keep the normal parent-death/shutdown semantics.
+            with contextlib.suppress(BrokenPipeError):
+                old.death_writer.send(Control.RETIRE)
         old.death_writer.close()
         old.proc.join(23)
         if old.proc.is_alive():

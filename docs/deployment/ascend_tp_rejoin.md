@@ -65,6 +65,28 @@ target system. This observation is workload-specific. No extra NPU is
 requested. Check device activity and verify embeddings after repair.
 Unset the preload flag and restart to restore spawn-on-failure behavior.
 
+## Optional CPU import ahead
+
+For the same configuration, set `HUST_TP2_IMPORT_AHEAD=1` in addition to
+both switches above. This experimental path is off by default. It was tested
+with vllm-ascend 0.32.0rc1+hust.cann91.tp2.1 on Ascend 910B2. Check backend
+compatibility before opting in. The two parked children used about 1.72 GiB
+combined PSS in the small BERT test. Allow extra host memory and startup CPU.
+
+The child imports backend dependencies before the handoff. During this
+CPU-only phase the optional FLA shared-memory tuning probe uses conservative
+settings to avoid opening a device. The child freezes its CPU import graph
+before receiving the final layout. New device and model objects remain
+collectible. After a fenced execution failure the parent explicitly retires
+rank 1. This rank exits immediately after worker shutdown and skips interpreter
+exit callbacks. Do not use with plugins requiring Python atexit hooks.
+Ordinary shutdown and parent loss retain their existing semantics.
+
+Leave CPU binding at its normal setting unless the deployment has an
+incompatible NUMA mask. If binding consistently fails, test the separate
+backend option `--additional-config '{"enable_cpu_binding":false}'`.
+Unset the import-ahead switch and restart to return to CPU preload alone.
+
 ## Dedicated hardware regression
 
 On two reserved NPUs with an isolated test environment, set

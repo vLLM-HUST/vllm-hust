@@ -165,6 +165,10 @@ is_tma_supported = (
 
 
 def get_all_max_shared_mem():
+    # During CPU-only BERT preload this optional CUDA tuning probe would
+    # initialize Ascend via Triton. Use the existing conservative fallback.
+    if device == "npu" and os.environ.get("_HUST_IMPORTING_TP2_CPU") == "1":
+        return [-1]
     try:
         return [
             triton.runtime.driver.active.utils.get_device_properties(i)[
