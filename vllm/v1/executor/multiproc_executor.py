@@ -875,6 +875,8 @@ class WorkerProc:
         destroy_model_parallel()
         destroy_distributed_environment()
 
+    _retire_after_shutdown = False
+
     def monitor_death_pipe(self, death_pipe, shutdown_requested: threading.Event):
         if death_pipe is None:
             return
@@ -986,7 +988,10 @@ class WorkerProc:
             if kwargs["vllm_config"].parallel_config.numa_bind:
                 numa_utils.log_current_affinity_state(f"Worker_{worker.rank}")
 
-            worker.monitor_death_pipe(death_pipe, shutdown_requested)
+            monitor = death_pipe
+            if rank == 1 and death_pipe is not None and _rejoin.import_ahead():
+                monitor = _rejoin.RetirementPipe(death_pipe, worker)
+            worker.monitor_death_pipe(monitor, shutdown_requested)
 
             # Send READY once we know everything is loaded
             ready_writer.send(
@@ -1048,6 +1053,12 @@ class WorkerProc:
             # Clean up once worker exits busy loop
             if worker is not None:
                 worker.shutdown()
+                if worker._retire_after_shutdown is True:
+                    # This child is already fenced. All queue, extension,
+                    # device and distributed teardown above must succeed.
+                    # Avoid waiting for interpreter teardown on the failed rank.
+                    logger.info("REJOIN retiring failed peer after worker shutdown")
+                    os._exit(0)
 
     class ResponseStatus(Enum):
         SUCCESS = auto()
