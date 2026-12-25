@@ -2,6 +2,14 @@
 
 vLLM provides an HTTP server that is compatible with many interfaces!
 
+## Graceful HTTP shutdown
+
+With a positive `--shutdown-timeout` (seconds), SIGTERM or SIGINT stops new
+HTTP requests. A new request can receive HTTP 503 or a closed connection.
+Requests already in progress can finish response processing, including
+embedding serialization, before the engine shuts down. The engine receives
+the remaining request budget. A timeout of zero keeps immediate abort mode.
+
 ## OpenAI-Compatible Server
 
 We currently support the following OpenAI APIs:

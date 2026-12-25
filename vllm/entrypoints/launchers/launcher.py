@@ -11,6 +11,8 @@ from typing import Any
 
 import uvicorn
 from fastapi import FastAPI
+from starlette.responses import Response
+from starlette.types import Receive, Scope, Send
 
 from vllm import envs
 from vllm.engine.protocol import EngineClient
@@ -249,12 +251,37 @@ async def serve_http(
     )
 
     shutdown_event = asyncio.Event()
+    deadline: float | None = None
+    timeout = (
+        engine_client.vllm_config.shutdown_timeout if engine_client is not None else 0
+    )
+
+    if timeout > 0:
+        # Existing keep-alive connections can submit work until Uvicorn
+        # stops its listeners on the next tick. Seal admission immediately.
+        loaded_app = config.loaded_app
+
+        async def admit(scope: Scope, receive: Receive, send: Send) -> None:
+            if deadline is not None and scope["type"] == "http":
+                await Response(status_code=503)(scope, receive, send)
+                return
+            await loaded_app(scope, receive, send)
+
+        config.loaded_app = admit
 
     def signal_handler() -> None:
+        nonlocal deadline
         if shutdown_event.is_set():
             return
         logger.info_once("[shutdown] API server: shutdown triggered")
         shutdown_event.set()
+        if timeout > 0:
+            deadline = loop.time() + timeout
+            grace = config.timeout_graceful_shutdown
+            config.timeout_graceful_shutdown = (
+                timeout if grace is None else min(timeout, grace)
+            )
+            server.should_exit = True
 
     async def dummy_shutdown() -> None:
         pass
@@ -265,14 +292,14 @@ async def serve_http(
     async def handle_shutdown() -> None:
         await shutdown_event.wait()
 
-        if engine_client is not None:
-            timeout = engine_client.vllm_config.shutdown_timeout
-            mode = "abort" if timeout == 0 else "drain"
+        if deadline is not None:
+            # serve() will drain connections, ASGI tasks and lifespan before
+            # returning. Do not cancel it or destroy the renderer meanwhile.
+            return
 
+        if engine_client is not None:
             logger.info(
-                "[shutdown] API server: stopping engine client mode=%s timeout=%ss",
-                mode,
-                timeout,
+                "[shutdown] API server: stopping engine client mode=abort timeout=0s"
             )
 
             await loop.run_in_executor(
@@ -285,13 +312,19 @@ async def serve_http(
         server_task.cancel()
         if watchdog_task is not None:
             watchdog_task.cancel()
-        if ssl_cert_refresher:
-            ssl_cert_refresher.stop()
 
     shutdown_task = loop.create_task(handle_shutdown())
 
     try:
         await server_task
+        if deadline is not None:
+            remaining = max(0.0, deadline - loop.time())
+            logger.info(
+                "[shutdown] HTTP drain finished, engine budget %.3fs", remaining
+            )
+            await loop.run_in_executor(
+                None, partial(engine_client.shutdown, timeout=remaining)
+            )
         return dummy_shutdown()
     except asyncio.CancelledError:
         port = uvicorn_kwargs["port"]
@@ -307,6 +340,8 @@ async def serve_http(
         return server.shutdown()
     finally:
         shutdown_task.cancel()
+        if ssl_cert_refresher:
+            ssl_cert_refresher.stop()
         if watchdog_task is not None:
             watchdog_task.cancel()
 
