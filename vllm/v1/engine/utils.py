@@ -63,8 +63,22 @@ def get_engine_process_shutdown_timeout(
     budget for a positive request timeout must not receive a fresh grace period
     because EngineCore relies on that deadline to enforce request draining.
     """
-    if request_timeout == 0 and process_timeout == 0 and current_platform.is_rocm():
-        return ROCM_ENGINE_PROCESS_SHUTDOWN_TIMEOUT_S
+    if request_timeout == 0 and process_timeout == 0:
+        if current_platform.is_rocm():
+            return ROCM_ENGINE_PROCESS_SHUTDOWN_TIMEOUT_S
+        # Let CPU workers finish teardown when the operator requested a
+        # cleanup budget. Preserve immediate termination when it is unset.
+        if current_platform.is_cpu() and envs.is_set(
+            "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS"
+        ):
+            try:
+                return max(0, envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS)
+            except ValueError:
+                # A bad setting must not prevent SIGTERM during startup cleanup.
+                logger.warning(
+                    "Invalid VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS during CPU "
+                    "shutdown. Keeping the original process timeout."
+                )
     return process_timeout
 
 
@@ -370,7 +384,7 @@ class CoreEngineProcManager:
             )
             if process_timeout != timeout:
                 logger.info(
-                    "[shutdown] EngineCore process manager: using %ss ROCm "
+                    "[shutdown] EngineCore process manager: using %ss "
                     "cleanup grace after immediate request abort",
                     process_timeout,
                 )
