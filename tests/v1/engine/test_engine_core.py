@@ -408,8 +408,10 @@ def test_engine_core_concurrent_batches():
         req_id = (req_id + 1) % 2
 
 
-@pytest.mark.parametrize("encoder_only", [True, False])
-def test_async_step_skips_sampling_for_mm_encoder_only(encoder_only):
+@pytest.mark.parametrize(
+    "encoder_only,peer_error", [(True, False), (False, False), (False, True)]
+)
+def test_async_step_skips_sampling_for_mm_encoder_only(encoder_only, peer_error):
     """Encoder outputs are complete; only language-model steps need sampling."""
     core = MagicMock()
     core.batch_queue = deque()
@@ -424,13 +426,22 @@ def test_async_step_skips_sampling_for_mm_encoder_only(encoder_only):
 
     output = MagicMock()
     executed: Future[ModelRunnerOutput | None] = Future()
-    executed.set_result(output if encoder_only else None)
+    if peer_error:
+        executed.set_exception(RuntimeError("peer failed during execution"))
+    else:
+        executed.set_result(output if encoder_only else None)
     sampled: Future[ModelRunnerOutput | None] = Future()
     sampled.set_result(None if encoder_only else output)
     core.model_executor.execute_model.return_value = executed
     core.model_executor.sample_tokens.return_value = sampled
 
     EngineCore.step_with_batch_queue(core)
+    if peer_error:
+        with pytest.raises(RuntimeError, match="peer failed during execution"):
+            EngineCore.step_with_batch_queue(core)
+        core.scheduler.on_batch_abort.assert_called_once_with(None)
+        core.scheduler.update_from_output.assert_not_called()
+        return
     if core.batch_queue:
         EngineCore.step_with_batch_queue(core)
 

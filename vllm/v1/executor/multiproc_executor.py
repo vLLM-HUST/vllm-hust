@@ -10,7 +10,7 @@ import time
 import traceback
 import weakref
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from concurrent.futures import Future, InvalidStateError
 from contextlib import suppress
 from dataclasses import dataclass
@@ -425,29 +425,40 @@ class MultiprocExecutor(Executor):
             send_method = method
         else:
             send_method = cloudpickle.dumps(method, protocol=pickle.HIGHEST_PROTOCOL)
+        if output_rank is not None and not 0 <= output_rank < len(self.response_mqs):
+            raise ValueError(f"Invalid reply rank: {output_rank}")
         self.rpc_broadcast_mq.enqueue((send_method, args, kwargs, output_rank))
 
-        response_mqs: Sequence[MessageQueue] = self.response_mqs
-        if output_rank is not None:
-            response_mqs = (response_mqs[output_rank],)
+        # A unique reply rank selects the payload, never the success quorum.
+        # Keep every rank's FIFO aligned even when a worker reports failure.
+        response_mqs = tuple(self.response_mqs)
 
         def get_response():
+            if self.is_failed:
+                raise RuntimeError("Executor failed.")
             responses = []
-            for mq in response_mqs:
+            errors = []
+            for rank, mq in enumerate(response_mqs):
                 dequeue_timeout = (
                     None if deadline is None else max(0.0, deadline - time.monotonic())
                 )
                 try:
                     status, result = mq.dequeue(timeout=dequeue_timeout)
                 except TimeoutError as e:
-                    raise TimeoutError(f"RPC call to {method} timed out.") from e
+                    # A late reply cannot safely be attributed to the next RPC.
+                    self.is_failed = True
+                    raise TimeoutError(
+                        f"RPC call to {method} timed out waiting for rank {rank}."
+                    ) from e
+                except Exception:
+                    self.is_failed = True
+                    raise
                 if status != WorkerProc.ResponseStatus.SUCCESS:
-                    raise RuntimeError(
-                        f"Worker failed with error '{result}', please check the"
-                        " stack trace above for the root cause"
-                    )
+                    errors.append(f"rank {rank}: {result}")
                 responses.append(result)
-            return responses[0] if output_rank is not None else responses
+            if errors:
+                raise RuntimeError("Worker RPC failed: " + "; ".join(errors))
+            return responses[output_rank] if output_rank is not None else responses
 
         future = FutureWrapper(
             self.futures_queue, get_response=get_response, aggregate=aggregate
@@ -1001,7 +1012,7 @@ class WorkerProc:
         SUCCESS = auto()
         FAILURE = auto()
 
-    def enqueue_output(self, output: Any):
+    def enqueue_output(self, output: Any, status_only: bool = False):
         """Prepares output from the worker and enqueues it to the
         worker_response_mq. If the output is an Exception, it is
         converted to a FAILURE response.
@@ -1013,22 +1024,26 @@ class WorkerProc:
                 logger.exception("Error getting async model runner output")
                 output = e
 
+        result: tuple[WorkerProc.ResponseStatus, Any]
         if isinstance(output, Exception):
             result = (WorkerProc.ResponseStatus.FAILURE, str(output))
         else:
-            result = (WorkerProc.ResponseStatus.SUCCESS, output)
+            result = (
+                WorkerProc.ResponseStatus.SUCCESS,
+                None if status_only else output,
+            )
         if (response_mq := self.worker_response_mq) is not None:
             response_mq.enqueue(result)
 
-    def handle_output(self, output: Any):
+    def handle_output(self, output: Any, *, status_only: bool = False):
         """Handles output from the worker. If async scheduling is enabled,
         it is passed to the async_output_busy_loop thread. Otherwise, it is
         enqueued directly to the worker_response_mq.
         """
         if self.use_async_scheduling:
-            self.async_output_queue.put(output)
+            self.async_output_queue.put((output, status_only))
         else:
-            self.enqueue_output(output)
+            self.enqueue_output(output, status_only)
 
     def async_output_busy_loop(self):
         """Entrypoint for the thread which handles outputs asynchronously."""
@@ -1044,8 +1059,8 @@ class WorkerProc:
             current_platform.set_device(self.worker.device)
 
         while True:
-            output = self.async_output_queue.get()
-            self.enqueue_output(output)
+            output, status_only = self.async_output_queue.get()
+            self.enqueue_output(output, status_only)
 
     def worker_busy_loop(self):
         """Main busy loop for Multiprocessing Workers."""
@@ -1075,18 +1090,19 @@ class WorkerProc:
             # timeout, so the pre-call feed can go stale while the result
             # is serialized/enqueued in handle_output().
             watchdog.feed()
-
-            if output_rank is None or self.rank == output_rank:
-                self.handle_output(output)
         except Exception as e:
             # Notes have been introduced in python 3.11
             if hasattr(e, "add_note"):
                 e.add_note(traceback.format_exc())
             logger.exception("WorkerProc hit an exception.")
-            # enqueue_output converts the exception to a FAILURE response
-            # containing its string representation before transport.
-            if output_rank is None or self.rank == output_rank:
-                self.handle_output(e)
+            output = e
+
+        # Queue acknowledgments in the same order as normal replies. Resolve
+        # deferred outputs before acknowledging: get_output() can itself fail.
+        if output_rank is None or self.rank == output_rank:
+            self.handle_output(output)
+        else:
+            self.handle_output(output, status_only=True)
 
     @staticmethod
     def setup_proc_title_and_log_prefix(enable_ep: bool) -> None:
